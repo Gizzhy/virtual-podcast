@@ -1,0 +1,69 @@
+rules_version = '2';
+
+// Studio security model
+// --------------------
+// Everyone has a Firebase identity: hosts sign in with Google, guests are
+// signed in anonymously behind a name field. A room link is a capability —
+// holding it lets you read the room and add yourself as a participant — but it
+// never lets you touch somebody else's data.
+//
+// Sessions and recording tracks are written only by the server (Admin SDK),
+// because they carry the server-time stamps that alignment depends on and the
+// R2 object keys that uploads are authorized against. A client that could
+// forge either could desync a session or write over someone else's recording.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isRoomHost(roomId) {
+      return signedIn()
+        && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
+    }
+
+    match /rooms/{roomId} {
+      // Anyone with the link can read the room in order to join it.
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['hostUid', 'name', 'createdAt', 'activeSessionId'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 80;
+
+      // The host may rename the room, but never hand it to someone else.
+      allow update: if signedIn()
+        && resource.data.hostUid == request.auth.uid
+        && request.resource.data.hostUid == resource.data.hostUid;
+
+      allow delete: if signedIn() && resource.data.hostUid == request.auth.uid;
+
+      match /participants/{uid} {
+        allow read: if signedIn();
+
+        // You may only ever write your own participant document.
+        allow create, update: if signedIn()
+          && uid == request.auth.uid
+          && request.resource.data.displayName is string
+          && request.resource.data.displayName.size() >= 2
+          && request.resource.data.displayName.size() <= 40;
+
+        allow delete: if signedIn() && (uid == request.auth.uid || isRoomHost(roomId));
+      }
+    }
+
+    match /sessions/{sessionId} {
+      allow read: if signedIn();
+      allow write: if false; // server only
+
+      match /tracks/{trackId} {
+        allow read: if signedIn();
+        allow write: if false; // server only
+      }
+    }
+  }
+}

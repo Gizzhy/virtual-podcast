@@ -1,0 +1,99 @@
+'use client';
+
+import { useEffect, useRef, useState } from 'react';
+import { CAPTURE } from '@/lib/capture-config';
+
+export interface MicLevel {
+  /** 0..1, perceptual-ish (RMS mapped from dBFS). */
+  readonly level: number;
+  /** Peak hold over the last couple of seconds, 0..1. */
+  readonly peak: number;
+  /** True once we have seen any signal above the noise floor. */
+  readonly hasSignal: boolean;
+  /** True when recent samples are at or above 0 dBFS. */
+  readonly clipping: boolean;
+}
+
+const FLOOR_DB = -60;
+const PEAK_DECAY_PER_SECOND = 0.6;
+
+/**
+ * Mic level meter driven by an AnalyserNode on a dedicated AudioContext.
+ *
+ * We read the time-domain data and compute RMS rather than using
+ * frequency bins, because what the user needs to see is "is my voice arriving
+ * and am I clipping" — and with autoGainControl off, clipping is a real risk
+ * they have to fix themselves at the interface.
+ */
+export function useMicLevel(track: MediaStreamTrack | null): MicLevel {
+  const [state, setState] = useState<MicLevel>({
+    level: 0,
+    peak: 0,
+    hasSignal: false,
+    clipping: false,
+  });
+  const peakRef = useRef(0);
+
+  useEffect(() => {
+    if (!track) {
+      peakRef.current = 0;
+      setState({ level: 0, peak: 0, hasSignal: false, clipping: false });
+      return;
+    }
+
+    const context = new AudioContext({ sampleRate: CAPTURE.audio.sampleRate });
+    const source = context.createMediaStreamSource(new MediaStream([track]));
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0.2;
+    source.connect(analyser);
+
+    const buffer = new Float32Array(analyser.fftSize);
+    let frame = 0;
+    let lastAt = performance.now();
+    let seenSignal = false;
+
+    const tick = () => {
+      frame = requestAnimationFrame(tick);
+      analyser.getFloatTimeDomainData(buffer);
+
+      let sumSquares = 0;
+      let absPeak = 0;
+      for (let i = 0; i < buffer.length; i += 1) {
+        const sample = buffer[i] ?? 0;
+        sumSquares += sample * sample;
+        const abs = Math.abs(sample);
+        if (abs > absPeak) absPeak = abs;
+      }
+
+      const rms = Math.sqrt(sumSquares / buffer.length);
+      const db = rms > 0 ? 20 * Math.log10(rms) : FLOOR_DB;
+      const level = Math.min(1, Math.max(0, (db - FLOOR_DB) / -FLOOR_DB));
+
+      const now = performance.now();
+      const elapsed = (now - lastAt) / 1000;
+      lastAt = now;
+      peakRef.current = Math.max(level, peakRef.current - PEAK_DECAY_PER_SECOND * elapsed);
+
+      if (level > 0.08) seenSignal = true;
+
+      setState({
+        level,
+        peak: Math.max(0, peakRef.current),
+        hasSignal: seenSignal,
+        clipping: absPeak >= 0.999,
+      });
+    };
+
+    frame = requestAnimationFrame(tick);
+
+    return () => {
+      cancelAnimationFrame(frame);
+      source.disconnect();
+      analyser.disconnect();
+      void context.close();
+    };
+  }, [track]);
+
+  return state;
+}

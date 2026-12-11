@@ -1,0 +1,154 @@
+'use client';
+
+import { RoomAudioRenderer, RoomContext, useConnectionState, useParticipants } from '@livekit/components-react';
+import { ConnectionState, type Room } from 'livekit-client';
+import type { SettingsDrift } from '@/lib/media/capture';
+import type { CaptureStream } from '@/lib/media/capture';
+import { VideoGrid } from './video-grid';
+import { Button, Notice, Panel, StatRow } from './ui';
+
+export interface StudioProps {
+  readonly room: Room;
+  readonly roomName: string;
+  readonly isHost: boolean;
+  readonly capture: CaptureStream;
+  readonly drifts: readonly SettingsDrift[];
+  readonly micMutedInCall: boolean;
+  readonly cameraMutedInCall: boolean;
+  readonly onToggleMic: () => void;
+  readonly onToggleCamera: () => void;
+  readonly onLeave: () => void;
+}
+
+function ConnectionBadge() {
+  const state = useConnectionState();
+  const label: Record<ConnectionState, string> = {
+    [ConnectionState.Disconnected]: 'Disconnected',
+    [ConnectionState.Connecting]: 'Connecting',
+    [ConnectionState.Connected]: 'Live',
+    [ConnectionState.Reconnecting]: 'Reconnecting',
+    [ConnectionState.SignalReconnecting]: 'Reconnecting',
+  };
+  const tone =
+    state === ConnectionState.Connected
+      ? 'bg-emerald-500/15 text-emerald-300'
+      : state === ConnectionState.Disconnected
+        ? 'bg-red-500/15 text-red-300'
+        : 'bg-amber-500/15 text-amber-300';
+  return (
+    <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${tone}`}>{label[state]}</span>
+  );
+}
+
+function ParticipantList() {
+  const participants = useParticipants();
+  return (
+    <Panel className="space-y-1">
+      <h2 className="mb-2 text-sm font-semibold text-white">
+        In the room ({participants.length})
+      </h2>
+      {participants.map((participant) => (
+        <StatRow
+          key={participant.identity}
+          label={`${participant.name || participant.identity}${participant.isLocal ? ' (you)' : ''}`}
+          value={participant.isMicrophoneEnabled ? 'mic on' : 'mic off'}
+        />
+      ))}
+    </Panel>
+  );
+}
+
+export function Studio(props: StudioProps) {
+  const {
+    room,
+    roomName,
+    isHost,
+    capture,
+    drifts,
+    micMutedInCall,
+    cameraMutedInCall,
+    onToggleMic,
+    onToggleCamera,
+    onLeave,
+  } = props;
+
+  return (
+    <RoomContext.Provider value={room}>
+      <RoomAudioRenderer />
+      <div className="mx-auto max-w-6xl px-6 py-8">
+        <header className="mb-6 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-semibold text-white">{roomName}</h1>
+            <p className="text-xs text-ink-400">
+              {isHost ? 'Host' : 'Guest'} &middot; monitoring at low resolution, recording locally at
+              full quality
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <ConnectionBadge />
+            <Button variant="ghost" onClick={onLeave}>
+              Leave
+            </Button>
+          </div>
+        </header>
+
+        {drifts.length > 0 ? (
+          <div className="mb-4">
+            <Notice tone="error" title="Your camera changed resolution mid-session">
+              {drifts.map((drift, index) => (
+                <p key={index}>
+                  {drift.from.width}&times;{drift.from.height}@{drift.from.frameRate} &rarr;{' '}
+                  {drift.to.width}&times;{drift.to.height}@{drift.to.frameRate}
+                </p>
+              ))}
+              <p className="pt-1 text-xs">
+                Close any other app using the camera. If this happens during a recording, tell the
+                host: the affected track will need extra work in the render step.
+              </p>
+            </Notice>
+          </div>
+        ) : null}
+
+        <div className="grid gap-6 lg:grid-cols-[minmax(0,3fr)_minmax(0,1fr)]">
+          <div className="space-y-4">
+            <VideoGrid />
+            <div className="flex flex-wrap gap-2">
+              <Button variant={micMutedInCall ? 'danger' : 'secondary'} onClick={onToggleMic}>
+                {micMutedInCall ? 'Unmute in call' : 'Mute in call'}
+              </Button>
+              <Button variant={cameraMutedInCall ? 'danger' : 'secondary'} onClick={onToggleCamera}>
+                {cameraMutedInCall ? 'Show camera in call' : 'Hide camera in call'}
+              </Button>
+            </div>
+            <p className="text-xs text-ink-400">
+              Muting affects the live call only. From Phase 2 onwards your local recording keeps
+              running regardless, so nothing is lost from your own track.
+            </p>
+          </div>
+
+          <div className="space-y-4">
+            <ParticipantList />
+            <Panel className="space-y-1">
+              <h2 className="mb-2 text-sm font-semibold text-white">Your recording source</h2>
+              <StatRow
+                label="Resolution"
+                value={`${capture.report.width}×${capture.report.height}`}
+              />
+              <StatRow label="Frame rate" value={`${capture.report.frameRate} fps`} />
+              <StatRow label="Audio" value={`${capture.report.audioSampleRate ?? '?'} Hz`} />
+              <StatRow label="Format" value={capture.report.recordingMimeType ?? 'unknown'} />
+              <StatRow
+                label="Settings stable"
+                value={drifts.length === 0 ? 'yes' : `no (${drifts.length} change(s))`}
+              />
+            </Panel>
+            <Notice tone="info" title="Phase 1">
+              Recording is not wired up yet. This phase proves the live call, the Chrome gate and
+              the green room. Start and stop controls arrive in Phase 2.
+            </Notice>
+          </div>
+        </div>
+      </div>
+    </RoomContext.Provider>
+  );
+}

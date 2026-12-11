@@ -1,0 +1,263 @@
+'use client';
+
+import { useEffect, useRef } from 'react';
+import { CAPTURE } from '@/lib/capture-config';
+import { describeCaptureShortfall, type CaptureError, type CaptureStream } from '@/lib/media/capture';
+import type { DeviceList } from '@/lib/media/capture';
+import { MicMeter } from './mic-meter';
+import { Button, Field, Notice, Panel, Select, Spinner, StatRow, TextInput } from './ui';
+
+export interface GreenRoomProps {
+  readonly roomName: string;
+  readonly isHost: boolean;
+  readonly displayName: string;
+  readonly onDisplayNameChange: (value: string) => void;
+  readonly capture: CaptureStream | null;
+  readonly captureError: CaptureError | null;
+  readonly acquiring: boolean;
+  readonly devices: DeviceList;
+  readonly videoDeviceId: string | undefined;
+  readonly audioDeviceId: string | undefined;
+  readonly onSelectVideo: (deviceId: string) => void;
+  readonly onSelectAudio: (deviceId: string) => void;
+  readonly headphonesConfirmed: boolean;
+  readonly onHeadphonesConfirmedChange: (value: boolean) => void;
+  readonly onRetry: () => void;
+  readonly onJoin: () => void;
+  readonly joining: boolean;
+  readonly joinError: string | null;
+}
+
+export function GreenRoom(props: GreenRoomProps) {
+  const {
+    roomName,
+    isHost,
+    displayName,
+    onDisplayNameChange,
+    capture,
+    captureError,
+    acquiring,
+    devices,
+    videoDeviceId,
+    audioDeviceId,
+    onSelectVideo,
+    onSelectAudio,
+    headphonesConfirmed,
+    onHeadphonesConfirmedChange,
+    onRetry,
+    onJoin,
+    joining,
+    joinError,
+  } = props;
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const element = videoRef.current;
+    if (!element) return;
+    element.srcObject = capture?.stream ?? null;
+    if (capture) void element.play().catch(() => undefined);
+    return () => {
+      element.srcObject = null;
+    };
+  }, [capture]);
+
+  const shortfall = capture ? describeCaptureShortfall(capture.report) : [];
+  const nameOk = displayName.trim().length >= 2;
+  const canJoin = Boolean(capture) && nameOk && headphonesConfirmed && !joining;
+
+  return (
+    <div className="mx-auto max-w-5xl px-6 py-10">
+      <header className="mb-8">
+        <p className="text-xs font-medium tracking-widest text-ink-400 uppercase">Green room</p>
+        <h1 className="mt-1 text-2xl font-semibold text-white">{roomName}</h1>
+        <p className="mt-1 text-sm text-ink-400">
+          {isHost
+            ? 'You are the host. Check your camera and mic, then enter the studio.'
+            : 'Check your camera and mic, then enter the studio.'}
+        </p>
+      </header>
+
+      <div className="grid gap-6 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+        <div className="space-y-4">
+          <div className="relative aspect-video overflow-hidden rounded-xl border border-ink-700 bg-ink-900">
+            {capture ? (
+              <video
+                ref={videoRef}
+                className="mirrored h-full w-full object-cover"
+                muted
+                playsInline
+                autoPlay
+              />
+            ) : (
+              <div className="flex h-full items-center justify-center">
+                {acquiring ? (
+                  <Spinner label="Opening your camera and microphone…" />
+                ) : (
+                  <p className="px-6 text-center text-sm text-ink-400">
+                    No preview. Allow camera and microphone access to continue.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {captureError ? (
+            <Notice tone="error" title="Camera or microphone unavailable">
+              <p>{captureError.message}</p>
+              <Button variant="ghost" className="mt-2" onClick={onRetry}>
+                Try again
+              </Button>
+            </Notice>
+          ) : null}
+
+          {shortfall.length > 0 ? (
+            <Notice tone="warn" title="Not quite the target capture settings">
+              <ul className="list-disc space-y-1 pl-5">
+                {shortfall.map((note) => (
+                  <li key={note}>{note}</li>
+                ))}
+              </ul>
+              <p className="pt-1 text-xs">
+                You can still record. The render script handles mixed resolutions, but the grid will
+                upscale your track.
+              </p>
+            </Notice>
+          ) : null}
+        </div>
+
+        <div className="space-y-4">
+          <Panel className="space-y-4">
+            <Field label="Your name" hint="This names your recorded track and your tile in the call.">
+              <TextInput
+                value={displayName}
+                onChange={(event) => onDisplayNameChange(event.target.value)}
+                placeholder="e.g. Alex"
+                maxLength={40}
+                autoComplete="name"
+              />
+            </Field>
+
+            <Field label="Camera">
+              <Select
+                value={videoDeviceId ?? ''}
+                onChange={(event) => onSelectVideo(event.target.value)}
+                disabled={devices.cameras.length === 0}
+              >
+                {devices.cameras.length === 0 ? <option value="">No cameras found</option> : null}
+                {devices.cameras.map((device, index) => (
+                  <option key={device.deviceId} value={device.deviceId}>
+                    {device.label || `Camera ${index + 1}`}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+
+            <Field label="Microphone">
+              <Select
+                value={audioDeviceId ?? ''}
+                onChange={(event) => onSelectAudio(event.target.value)}
+                disabled={devices.microphones.length === 0}
+              >
+                {devices.microphones.length === 0 ? (
+                  <option value="">No microphones found</option>
+                ) : null}
+                {devices.microphones.map((device, index) => (
+                  <option key={device.deviceId} value={device.deviceId}>
+                    {device.label || `Microphone ${index + 1}`}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+
+            <MicMeter track={capture?.audioTrack ?? null} />
+          </Panel>
+
+          <Panel className="space-y-3">
+            <h2 className="text-sm font-semibold text-white">Headphones are required</h2>
+            <p className="text-sm text-ink-400">
+              Studio records your microphone with echo cancellation, noise suppression and automatic
+              gain control switched off, so your track stays clean and editable. That also means
+              your speakers would be recorded into everyone else&rsquo;s track, permanently. There
+              is no way to fix that afterwards.
+            </p>
+            <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-ink-700 bg-ink-800 p-3">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 accent-[var(--color-accent)]"
+                checked={headphonesConfirmed}
+                onChange={(event) => onHeadphonesConfirmedChange(event.target.checked)}
+              />
+              <span className="text-sm text-ink-200">
+                I am wearing headphones or earbuds, not using speakers.
+              </span>
+            </label>
+          </Panel>
+
+          <Panel className="space-y-1">
+            <h2 className="mb-2 text-sm font-semibold text-white">Capture settings</h2>
+            <StatRow
+              label="Target"
+              value={`${CAPTURE.video.width}×${CAPTURE.video.height} @ ${CAPTURE.video.frameRate}fps`}
+            />
+            <StatRow
+              label="Actual"
+              value={
+                capture
+                  ? `${capture.report.width}×${capture.report.height} @ ${capture.report.frameRate}fps`
+                  : '—'
+              }
+            />
+            <StatRow
+              label="Audio"
+              value={
+                capture
+                  ? `${capture.report.audioSampleRate ?? '?'} Hz · ${capture.report.audioChannelCount ?? '?'}ch`
+                  : '—'
+              }
+            />
+            <StatRow
+              label="Processing"
+              value={
+                capture
+                  ? [
+                      capture.report.echoCancellation ? 'AEC on' : 'AEC off',
+                      capture.report.noiseSuppression ? 'NS on' : 'NS off',
+                      capture.report.autoGainControl ? 'AGC on' : 'AGC off',
+                    ].join(' · ')
+                  : '—'
+              }
+            />
+            <StatRow label="Recorder" value={capture?.report.recordingMimeType ?? '—'} />
+            <StatRow
+              label="Bitrate"
+              value={`${Math.round(CAPTURE.recorder.videoBitsPerSecond / 1_000_000)} Mbps video · ${Math.round(
+                CAPTURE.recorder.audioBitsPerSecond / 1000,
+              )} kbps audio`}
+            />
+            <StatRow label="Browser" value={capture?.report.browser ?? '—'} />
+          </Panel>
+
+          {joinError ? (
+            <Notice tone="error" title="Could not enter the studio">
+              <p>{joinError}</p>
+            </Notice>
+          ) : null}
+
+          <Button className="w-full" onClick={onJoin} disabled={!canJoin}>
+            {joining ? 'Connecting…' : 'Enter the studio'}
+          </Button>
+          {!canJoin && !joining ? (
+            <p className="text-center text-xs text-ink-400">
+              {!capture
+                ? 'Waiting for camera and microphone access.'
+                : !nameOk
+                  ? 'Enter your name to continue.'
+                  : 'Confirm you are wearing headphones to continue.'}
+            </p>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}

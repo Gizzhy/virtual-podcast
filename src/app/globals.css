@@ -1,0 +1,48 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-ink-950: #08090c;
+  --color-ink-900: #0e1014;
+  --color-ink-800: #16191f;
+  --color-ink-700: #22262f;
+  --color-ink-600: #343a46;
+  --color-ink-400: #6b7280;
+  --color-ink-200: #c7cad1;
+  --color-accent: #5b8cff;
+  --color-accent-dim: #2f4f99;
+  --color-rec: #ff4d4f;
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', Menlo, Monaco, 'Cascadia Mono', monospace;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  background-color: var(--color-ink-950);
+  color: var(--color-ink-200);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Local preview is mirrored; remote participants are not. */
+.mirrored {
+  transform: scaleX(-1);
+}
+
+@keyframes rec-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.rec-dot {
+  animation: rec-pulse 1.4s ease-in-out infinite;
+}
