@@ -4,13 +4,27 @@ rules_version = '2';
 // --------------------
 // Everyone has a Firebase identity: hosts sign in with Google, guests are
 // signed in anonymously behind a name field. A room link is a capability —
-// holding it lets you read the room and add yourself as a participant — but it
-// never lets you touch somebody else's data.
+// holding it lets you read that one room and add yourself as a participant —
+// but it never lets you enumerate anything.
+//
+// The distinction that matters here is `get` versus `list`:
+//
+//   get   reads one document you already know the id of. For rooms this is
+//         open to any signed-in user, because the id *is* the secret.
+//   list  runs a query. Firestore evaluates the rule against every document a
+//         query could return, so a `list` rule that references
+//         resource.data.hostUid forces the query to be constrained to your own
+//         documents — anything broader fails as a whole rather than leaking.
+//
+// Collection group queries are denied implicitly: they are only permitted by a
+// rule written against a recursive wildcard (`match /{path=**}/participants/…`),
+// and there is deliberately no such rule below. That is what stops a
+// cross-room `collectionGroup('participants')` or `collectionGroup('tracks')`.
 //
 // Sessions and recording tracks are written only by the server (Admin SDK),
 // because they carry the server-time stamps that alignment depends on and the
-// R2 object keys that uploads are authorized against. A client that could
-// forge either could desync a session or write over someone else's recording.
+// R2 object keys that uploads are authorized against. They denormalize hostUid
+// and participantUids precisely so these rules need no document lookups.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -19,20 +33,42 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    // Only Google accounts may own rooms. Anonymous guests can join rooms but
+    // never create them.
+    function isHostAccount() {
+      return signedIn() && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    // Room ids are generated with 22 characters of a 31-character alphabet.
+    // Enforcing the length here is what stops a client from creating a room at
+    // a short, sequential or otherwise guessable id.
+    function validRoomId(roomId) {
+      return roomId.matches('^[23456789abcdefghjkmnpqrstuvwxyz]{20,32}$');
+    }
+
     function isRoomHost(roomId) {
       return signedIn()
         && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
     }
 
-    match /rooms/{roomId} {
-      // Anyone with the link can read the room in order to join it.
-      allow read: if signedIn();
+    function isRoomParticipant(roomId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/rooms/$(roomId)/participants/$(request.auth.uid));
+    }
 
-      allow create: if signedIn()
-        && request.auth.token.firebase.sign_in_provider != 'anonymous'
+    match /rooms/{roomId} {
+      // The link is the key: anyone signed in who knows the id may read it.
+      allow get: if signedIn();
+
+      // You may only ever query your own rooms.
+      allow list: if signedIn() && resource.data.hostUid == request.auth.uid;
+
+      allow create: if isHostAccount()
+        && validRoomId(roomId)
         && request.resource.data.hostUid == request.auth.uid
         && request.resource.data.keys().hasOnly(['hostUid', 'name', 'createdAt', 'activeSessionId'])
         && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
         && request.resource.data.name.size() <= 80;
 
       // The host may rename the room, but never hand it to someone else.
@@ -43,7 +79,11 @@ service cloud.firestore {
       allow delete: if signedIn() && resource.data.hostUid == request.auth.uid;
 
       match /participants/{uid} {
-        allow read: if signedIn();
+        // Scoped to one room by its path, so a `get` here cannot cross rooms.
+        allow get: if signedIn();
+
+        // Seeing who else is in a room requires having joined it yourself.
+        allow list: if isRoomParticipant(roomId);
 
         // You may only ever write your own participant document.
         allow create, update: if signedIn()
@@ -57,11 +97,25 @@ service cloud.firestore {
     }
 
     match /sessions/{sessionId} {
-      allow read: if signedIn();
+      // Readable by the host and by the people who were actually in it.
+      allow get: if signedIn()
+        && (resource.data.hostUid == request.auth.uid
+            || request.auth.uid in resource.data.participantUids);
+
+      // Only the host may query sessions, and only their own.
+      allow list: if signedIn() && resource.data.hostUid == request.auth.uid;
+
       allow write: if false; // server only
 
       match /tracks/{trackId} {
-        allow read: if signedIn();
+        // Your own track, or any track if you are the host.
+        allow get: if signedIn()
+          && (resource.data.hostUid == request.auth.uid
+              || resource.data.participantUid == request.auth.uid);
+
+        // Only the host lists tracks, for the upload-progress and sessions UI.
+        allow list: if signedIn() && resource.data.hostUid == request.auth.uid;
+
         allow write: if false; // server only
       }
     }

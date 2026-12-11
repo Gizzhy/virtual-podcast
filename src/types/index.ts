@@ -42,6 +42,11 @@ export interface Session {
   readonly id: string;
   readonly roomId: string;
   readonly hostUid: string;
+  /**
+   * Everyone who was in the room when recording started. Denormalized so the
+   * security rules can authorize a read without a document lookup.
+   */
+  readonly participantUids: readonly string[];
   readonly state: SessionState;
   readonly createdAtServer: number;
   readonly startedAtServer: number | null;
@@ -54,6 +59,8 @@ export interface RecordingTrack {
   readonly id: string;
   readonly sessionId: string;
   readonly roomId: string;
+  /** Denormalized from the session, so rules can authorize without a lookup. */
+  readonly hostUid: string;
   readonly participantUid: string;
   readonly displayName: string;
   readonly mimeType: string;

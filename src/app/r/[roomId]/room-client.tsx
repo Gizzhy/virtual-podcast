@@ -5,7 +5,7 @@ import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { signInAsGuest } from '@/lib/auth';
 import { firestore } from '@/lib/firebase/client';
 import { asRoom, participantDoc, paths } from '@/lib/firebase/schema';
-import { isValidShortId, sanitizeDisplayName } from '@/lib/ids';
+import { isValidRoomId, sanitizeDisplayName } from '@/lib/ids';
 import {
   acquireCaptureStream,
   CaptureError,
@@ -59,7 +59,7 @@ export function RoomClient({ roomId }: { roomId: string }) {
   // Load the room document once we have an identity.
   useEffect(() => {
     if (auth.status !== 'signed-in' || !auth.user) return;
-    if (!isValidShortId(roomId)) {
+    if (!isValidRoomId(roomId)) {
       setLoadError('That room link is not valid.');
       return;
     }

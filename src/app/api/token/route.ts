@@ -8,7 +8,7 @@ import {
   UnauthorizedError,
   verifyBearerToken,
 } from '@/lib/firebase/admin';
-import { isValidShortId, sanitizeDisplayName } from '@/lib/ids';
+import { isValidRoomId, sanitizeDisplayName } from '@/lib/ids';
 import type { TokenResponse } from '@/types';
 
 export const runtime = 'nodejs';
@@ -40,7 +40,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     const body = (await request.json().catch(() => ({}))) as Body;
 
     const roomId = typeof body.roomId === 'string' ? body.roomId : '';
-    if (!isValidShortId(roomId)) {
+    if (!isValidRoomId(roomId)) {
       return NextResponse.json({ error: 'Invalid roomId' }, { status: 400 });
     }
 
