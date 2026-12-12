@@ -97,10 +97,23 @@ service cloud.firestore {
     }
 
     match /sessions/{sessionId} {
-      // Readable by the host and by the people who were actually in it.
+      // Readable by the host, by anyone listed on the session, and by anyone
+      // who is a participant of the session's room.
+      //
+      // The third clause is what makes late joining work. A guest who arrives
+      // after recording started is not in participantUids yet, and without it
+      // their Firestore listener would be denied — which is exactly the
+      // listener the late-join reconcile depends on, so they would never learn
+      // that recording is live. The server adds them to participantUids when
+      // they register, but the rule must not wait for that round trip.
+      //
+      // CEL short-circuits, so the lookup in isRoomParticipant only costs a
+      // read in the late-join case; the host and listed participants resolve
+      // with no lookup at all.
       allow get: if signedIn()
         && (resource.data.hostUid == request.auth.uid
-            || request.auth.uid in resource.data.participantUids);
+            || request.auth.uid in resource.data.participantUids
+            || isRoomParticipant(resource.data.roomId));
 
       // Only the host may query sessions, and only their own.
       allow list: if signedIn() && resource.data.hostUid == request.auth.uid;
@@ -111,7 +124,8 @@ service cloud.firestore {
         // Your own track, or any track if you are the host.
         allow get: if signedIn()
           && (resource.data.hostUid == request.auth.uid
-              || resource.data.participantUid == request.auth.uid);
+              || resource.data.participantUid == request.auth.uid
+              || isRoomParticipant(resource.data.roomId));
 
         // Only the host lists tracks, for the upload-progress and sessions UI.
         allow list: if signedIn() && resource.data.hostUid == request.auth.uid;

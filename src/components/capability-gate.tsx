@@ -24,29 +24,43 @@ export function CapabilityGate({ children }: { children: ReactNode }) {
   }
 
   if (report.verdict === 'blocked') {
+    const showChromeLink = report.blockReason !== 'platform';
     return (
       <div className="mx-auto flex min-h-screen max-w-xl items-center px-6">
         <Panel className="w-full space-y-4">
-          <h1 className="text-xl font-semibold text-white">Please use Google Chrome</h1>
-          <p className="text-sm text-ink-400">
-            Studio records every participant locally in full quality, which needs browser features{' '}
-            {report.brand.label} does not provide. Chrome on macOS or Windows is the tested setup.
-          </p>
-          <Notice tone="error" title="What is missing here">
-            <ul className="list-disc space-y-1 pl-5">
-              {report.missing.map((item) => (
-                <li key={item}>{item}</li>
-              ))}
-            </ul>
-          </Notice>
-          <a
-            className="inline-block text-sm font-semibold text-accent hover:underline"
-            href="https://www.google.com/chrome/"
-            target="_blank"
-            rel="noreferrer"
-          >
-            Download Chrome &rarr;
-          </a>
+          <h1 className="text-xl font-semibold text-white">{report.headline}</h1>
+          <p className="text-sm text-ink-400">{report.explanation}</p>
+
+          {report.blockReason === 'platform' ? (
+            <Notice tone="error" title="Detected">
+              <p>{report.platform.label}</p>
+              <p className="text-xs">
+                On iPhone and iPad every browser, Chrome included, runs on Safari&rsquo;s engine, so
+                switching browser there does not help.
+              </p>
+            </Notice>
+          ) : null}
+
+          {report.missing.length > 0 ? (
+            <Notice tone="error" title="What is missing here">
+              <ul className="list-disc space-y-1 pl-5">
+                {report.missing.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </Notice>
+          ) : null}
+
+          {showChromeLink ? (
+            <a
+              className="inline-block text-sm font-semibold text-accent hover:underline"
+              href="https://www.google.com/chrome/"
+              target="_blank"
+              rel="noreferrer"
+            >
+              Download Chrome &rarr;
+            </a>
+          ) : null}
         </Panel>
       </div>
     );

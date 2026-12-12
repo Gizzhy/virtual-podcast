@@ -17,7 +17,7 @@ Chrome on macOS or Windows. Headphones required — see "Why headphones" below.
 | Phase | Scope | State |
 |---|---|---|
 | 1 | Setup, Firebase auth, rooms, LiveKit call, browser gate, green room | **done** |
-| 2 | Local recording, synced start/stop, IndexedDB chunks, download-to-disk | next |
+| 2 | Local recording, synced start/stop, IndexedDB chunks, download-to-disk | **done** |
 | 3 | R2 multipart upload, crash recovery, progress, "safe to leave" | — |
 | 4 | Clock offset, server-time stamps, countdown beep, `/sessions` | — |
 | 5 | ffmpeg render script: aligned tracks + grid video | — |
@@ -142,6 +142,25 @@ explicitly — input level is yours to set at the interface.
 
 ---
 
+## The browser gate
+
+Three gates, in order, and the order matters:
+
+1. **Platform.** Phones and tablets are blocked outright with "Please join from a
+   laptop or desktop using Chrome", before any feature is probed. Phase 1
+   testing found iOS Safari passing every capability check — it answers
+   `MediaRecorder.isTypeSupported` affirmatively for a format it cannot usefully
+   produce — and a phone could not do the job anyway. iPadOS sends a desktop
+   macOS user agent on purpose, so it is caught by reported touch points, which
+   no Mac has. On iOS every browser is WebKit, so Chrome there is blocked too.
+2. **Engine.** Desktop Safari and Firefox are blocked by name, not by
+   consequence, because `isTypeSupported` is not trustworthy enough to be the
+   only thing between a guest and an unusable recording.
+3. **Capability.** For everything Chromium-ish: eight feature checks, and an
+   amber "untested" banner for non-Chrome Chromium (Edge, Brave, Arc all work).
+
+---
+
 ## Testing Phase 1
 
 Two machines are better than two windows, but two windows prove most of it.
@@ -245,9 +264,127 @@ both machines.
 
 ---
 
-## What I would like to know from your run
+### What I would like to know from your run
 
 - Did Processing read `AEC off · NS off · AGC off` on every machine, Mac and Windows?
 - Which recorder mime type each machine selected.
 - Whether actual capture matched 1920×1080@30, and on what camera if not.
 - Whether `Settings stable` stayed `yes` across a full 10-minute call.
+
+---
+
+## Testing Phase 2
+
+Nothing is uploaded yet. Recording is written to IndexedDB and saved to disk by
+hand, which is the point: it isolates capture from the network.
+
+Two machines with two Google accounts is the real test; one machine with a
+normal and an incognito window proves most of it. **Wear headphones.**
+
+### A. Recording together
+
+1. Host and at least one guest enter the studio.
+2. Host panel shows **Recording / idle** and a **Start recording everyone** button.
+   Guests see no start button, just "The host controls recording".
+3. Host clicks start. Within a second or so:
+   - a pulsing red **REC** badge with a running timer appears at the top of
+     **every** participant's screen, not just the host's;
+   - every "Your local recording" panel flips to **recording** and the chunk
+     counter starts climbing, one chunk roughly every 2 seconds;
+   - the host's **Per person** list fills in with each participant's state,
+     chunk count and bytes, updating every 3 seconds.
+4. Firestore: `sessions/<id>` exists with `state: "recording"`, a numeric
+   `startedAtServer`, and `participantUids` listing everyone. `rooms/<id>`
+   now has `activeSessionId` pointing at it.
+5. Record for about a minute. Check the console on each machine for
+   `[recorder] started` with the mime type, resolution and bitrate, and
+   `[recorder] first frame at …`.
+6. **Mute yourself in the call** while recording. The chunk counter must keep
+   climbing — muting is a call-only control, and your own track keeps your
+   audio. (Verify it in the saved file afterwards.)
+7. Host clicks **Stop recording everyone**. Everyone's REC badge disappears,
+   state goes to **ready**, and `[recorder] stopped` logs chunk count, bytes
+   and duration. `rooms/<id>.activeSessionId` is back to `null` and the session
+   reads `state: "done"` with a `stoppedAtServer`.
+
+### B. The resolution-stability check (point #1, verified against the bytes)
+
+8. On each machine, click **Download** under "Saved on this machine". You get
+   `<name>-<sessionId>-<trackId>.mkv` (or `.webm` on a machine that fell back).
+9. Run the verifier over every downloaded file:
+   ```bash
+   npm run verify -- ~/Downloads/*.mkv
+   ```
+10. Each file must report **`resolution stable at 1920×1080 for all N frames`**
+    and **PASS**. A `CHANGED n time(s)` result prints the timestamp of every
+    switch, and the script exits non-zero.
+11. Sanity-check the rest of its output: measured fps near 30, audio 48000 Hz,
+    and a frame span close to how long you recorded. "duration absent" is
+    expected and harmless — browser recordings have no container duration, and
+    Phase 5 remuxes to fix it.
+12. Now provoke a real failure. Start a new recording, and while it runs open
+    Photo Booth or a Zoom test call to grab the same camera. You should see the
+    red drift banner in the studio, the host's Per person row should show
+    `n drift(s)`, and the saved track's local entry should list the drift.
+    Download that file and run the verifier: it must **FAIL** and name the
+    timestamp where the resolution changed. That is the whole point of the
+    check — the live watcher and the file agree.
+
+### C. A guest joining mid-recording
+
+This is the late-join reconcile path, and it does not use the start packet at
+all — a guest who was not in the room never received it.
+
+13. Start recording with the host and one guest.
+14. While recording, open the room link in a **third** window (a second
+    incognito profile, or another machine) and join as a new guest.
+15. That guest should begin recording **on its own**, within a second or two of
+    entering the studio, with no action from the host:
+    - its console logs `[recording] reconciling: session is live, starting locally`;
+    - the REC badge appears with a timer starting from zero, since their track
+      genuinely starts later;
+    - the host's Per person list grows a row for them.
+16. Firestore: `sessions/<id>.participantUids` now includes the late joiner's
+    uid, added server-side by `/api/sessions/register`.
+17. Host stops. The late joiner stops too, and their saved track is shorter
+    than the others. That length difference is exactly what the Phase 5 render
+    step pads out.
+18. Download and verify the late joiner's file as well — it must PASS too.
+
+### D. Crash safety
+
+19. Start recording. After ~30 seconds, kill the tab hard (Chrome's Task
+    Manager → End process, or quit Chrome entirely). Do **not** click stop.
+20. Reopen the room and enter the studio. "Saved on this machine" lists the
+    interrupted track with its chunk count and byte total intact.
+21. Download it and run the verifier. It should PASS: a MediaRecorder file
+    truncated at a chunk boundary is still a valid file, which is the entire
+    reason chunks hit IndexedDB before anything else touches them.
+22. Try to close the tab while recording, or with an unsaved track in the list.
+    Chrome must show its "Leave site?" confirmation.
+23. Check **Eviction-proof** in your local panel. It should read `yes`; Chrome
+    grants persistent storage to sites you visit often and may refuse at first,
+    in which case you get an amber warning instead of silence.
+
+### E. Reconnect reconcile
+
+24. While recording, turn Wi-Fi off on a guest machine for ~20 seconds, then
+    back on. The local recorder must keep running throughout — it has no
+    network dependency — and the chunk counter must not stall.
+25. Have the host stop while that guest is still offline. When the guest
+    reconnects, the room listener sees `activeSessionId: null` and stops that
+    guest's recorder automatically, logging
+    `[recording] reconciling: session ended, stopping locally`. They keep
+    everything recorded up to that point.
+
+### What I would like to know from your run
+
+- Did the verifier PASS on every track from a full-length multi-person recording?
+- Chunk counts and byte totals per machine — roughly 1 MB/s/person is expected
+  at 8 Mbps, so a minute should be near 60 MB.
+- Did the late joiner start recording by itself, and how long did it take?
+- Did anyone's machine report drift during a normal session, with nothing else
+  touching the camera?
+- Does **Eviction-proof** read `yes` on each machine?
+
+---

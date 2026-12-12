@@ -17,7 +17,7 @@ export const ROOM_ID_LENGTH = 22;
 export const ROOM_ID_MIN_LENGTH = 20;
 export const ROOM_ID_MAX_LENGTH = 32;
 
-export function generateRoomId(length = ROOM_ID_LENGTH): string {
+export function generateId(length: number): string {
   const bytes = new Uint8Array(length);
   crypto.getRandomValues(bytes);
   let out = '';
@@ -25,6 +25,26 @@ export function generateRoomId(length = ROOM_ID_LENGTH): string {
     out += ALPHABET[(bytes[i] ?? 0) % ALPHABET.length];
   }
   return out;
+}
+
+export function generateRoomId(length = ROOM_ID_LENGTH): string {
+  return generateId(length);
+}
+
+/** Session ids are never shared as links, but stay unguessable anyway. */
+export function generateSessionId(): string {
+  return generateId(20);
+}
+
+/** Per-participant recording track id, unique within a session. */
+export function generateTrackId(): string {
+  return generateId(16);
+}
+
+const ID_PATTERN = new RegExp(`^[${ALPHABET}]{10,40}$`);
+
+export function isValidId(value: string): boolean {
+  return ID_PATTERN.test(value);
 }
 
 /**

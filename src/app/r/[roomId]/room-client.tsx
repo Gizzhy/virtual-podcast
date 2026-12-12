@@ -14,6 +14,7 @@ import {
 } from '@/lib/media/capture';
 import { useAuth } from '@/hooks/use-auth';
 import { useDevices } from '@/hooks/use-devices';
+import { useRecording } from '@/hooks/use-recording';
 import { useStudioRoom } from '@/hooks/use-studio-room';
 import { GreenRoom } from '@/components/green-room';
 import { Studio } from '@/components/studio';
@@ -43,6 +44,17 @@ export function RoomClient({ roomId }: { roomId: string }) {
 
   const { devices, refresh: refreshDevices } = useDevices(true);
   const studio = useStudioRoom(roomId, capture);
+
+  const isHost = Boolean(roomDoc && auth.user && roomDoc.hostUid === auth.user.uid);
+
+  const recording = useRecording({
+    room: studio.room,
+    capture,
+    roomId,
+    participantUid: auth.user?.uid ?? '',
+    displayName: sanitizeDisplayName(displayName) || 'Guest',
+    isHost,
+  });
 
   const captureRef = useRef<CaptureStream | null>(null);
   captureRef.current = capture;
@@ -143,8 +155,6 @@ export function RoomClient({ roomId }: { roomId: string }) {
     };
   }, []);
 
-  const isHost = Boolean(roomDoc && auth.user && roomDoc.hostUid === auth.user.uid);
-
   const handleJoin = useCallback(async () => {
     if (!auth.user || !capture || !roomDoc) return;
     const cleanName = sanitizeDisplayName(displayName);
@@ -182,9 +192,17 @@ export function RoomClient({ roomId }: { roomId: string }) {
   }, [auth.user, capture, displayName, isHost, roomDoc, roomId, studio]);
 
   const handleLeave = useCallback(async () => {
+    // Stop and flush before dropping the connection: the final chunk is worth
+    // more than a fast exit.
+    if (recording.localState === 'recording' || recording.localState === 'starting') {
+      const confirmed = window.confirm(
+        'You are still recording. Leaving stops your recording. Continue?',
+      );
+      if (!confirmed) return;
+    }
     await studio.disconnect();
     setStage('green');
-  }, [studio]);
+  }, [studio, recording.localState]);
 
   // Presence heartbeat, so the host's participant list does not go stale.
   useEffect(() => {
@@ -233,6 +251,7 @@ export function RoomClient({ roomId }: { roomId: string }) {
         onToggleMic={() => void studio.setMicMutedInCall(!studio.micMutedInCall)}
         onToggleCamera={() => void studio.setCameraMutedInCall(!studio.cameraMutedInCall)}
         onLeave={() => void handleLeave()}
+        recording={recording}
       />
     );
   }

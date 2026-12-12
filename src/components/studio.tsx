@@ -4,7 +4,10 @@ import { RoomAudioRenderer, RoomContext, useConnectionState, useParticipants } f
 import { ConnectionState, type Room } from 'livekit-client';
 import type { SettingsDrift } from '@/lib/media/capture';
 import type { CaptureStream } from '@/lib/media/capture';
+import type { RecordingController } from '@/hooks/use-recording';
 import { VideoGrid } from './video-grid';
+import { RecIndicator } from './rec-indicator';
+import { HostRecordingControls, LocalRecordingPanel } from './recording-controls';
 import { Button, Notice, Panel, StatRow } from './ui';
 
 export interface StudioProps {
@@ -18,6 +21,7 @@ export interface StudioProps {
   readonly onToggleMic: () => void;
   readonly onToggleCamera: () => void;
   readonly onLeave: () => void;
+  readonly recording: RecordingController;
 }
 
 function ConnectionBadge() {
@@ -38,6 +42,11 @@ function ConnectionBadge() {
   return (
     <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${tone}`}>{label[state]}</span>
   );
+}
+
+function HostControlsWithCount({ controller }: { controller: RecordingController }) {
+  const participants = useParticipants();
+  return <HostRecordingControls controller={controller} participantCount={participants.length} />;
 }
 
 function ParticipantList() {
@@ -70,11 +79,23 @@ export function Studio(props: StudioProps) {
     onToggleMic,
     onToggleCamera,
     onLeave,
+    recording,
   } = props;
+
+  const isRecording = recording.localState === 'recording' || recording.localState === 'starting';
 
   return (
     <RoomContext.Provider value={room}>
       <RoomAudioRenderer />
+      <RecIndicator
+        recording={isRecording}
+        startedAtEpoch={recording.localStartedAtEpoch}
+        warning={
+          recording.drifts.length > 0
+            ? 'Your camera changed resolution during this recording.'
+            : null
+        }
+      />
       <div className="mx-auto max-w-6xl px-6 py-8">
         <header className="mb-6 flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -121,12 +142,14 @@ export function Studio(props: StudioProps) {
               </Button>
             </div>
             <p className="text-xs text-ink-400">
-              Muting affects the live call only. From Phase 2 onwards your local recording keeps
-              running regardless, so nothing is lost from your own track.
+              Muting affects the live call only. Your local recording keeps running regardless, so
+              nothing is lost from your own track.
             </p>
           </div>
 
           <div className="space-y-4">
+            {isHost ? <HostControlsWithCount controller={recording} /> : null}
+            <LocalRecordingPanel controller={recording} />
             <ParticipantList />
             <Panel className="space-y-1">
               <h2 className="mb-2 text-sm font-semibold text-white">Your recording source</h2>
@@ -142,10 +165,13 @@ export function Studio(props: StudioProps) {
                 value={drifts.length === 0 ? 'yes' : `no (${drifts.length} change(s))`}
               />
             </Panel>
-            <Notice tone="info" title="Phase 1">
-              Recording is not wired up yet. This phase proves the live call, the Chrome gate and
-              the green room. Start and stop controls arrive in Phase 2.
-            </Notice>
+            {!isHost ? (
+              <Notice tone="info" title="The host controls recording">
+                Your camera and microphone are recorded on this machine when the host starts, and
+                the REC badge appears at the top of the screen. Keep this tab open and in the
+                foreground.
+              </Notice>
+            ) : null}
           </div>
         </div>
       </div>

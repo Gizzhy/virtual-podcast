@@ -1,6 +1,17 @@
 import { selectRecordingMime } from './mime';
+import { detectPlatform, type PlatformInfo } from './platform';
 
 export type GateVerdict = 'supported' | 'warn' | 'blocked';
+
+/**
+ * Why the gate blocked, which decides what the user is told.
+ *
+ * - platform: a phone or tablet. Nothing to fix in the browser.
+ * - engine:   a non-Chromium engine on the desktop (Safari, Firefox, anything
+ *             WebKit-backed). Fixable by switching browser.
+ * - capability: Chromium-ish, but something we need is genuinely missing.
+ */
+export type BlockReason = 'platform' | 'engine' | 'capability';
 
 export interface BrandInfo {
   /** Best-effort human label, e.g. "Chrome 141" or "Safari". */
@@ -14,6 +25,12 @@ export interface BrandInfo {
 export interface CapabilityReport {
   readonly verdict: GateVerdict;
   readonly brand: BrandInfo;
+  readonly platform: PlatformInfo;
+  readonly blockReason: BlockReason | null;
+  /** Headline for the block page. */
+  readonly headline: string;
+  /** One-sentence explanation shown under the headline. */
+  readonly explanation: string;
   /** Human-readable reasons a capability check failed. Empty when supported. */
   readonly missing: readonly string[];
   /** Non-fatal notes, e.g. "untested Chromium browser". */
@@ -79,6 +96,7 @@ function detectBrand(): BrandInfo {
  */
 export function checkCapabilities(): CapabilityReport {
   const brand = detectBrand();
+  const platform = detectPlatform();
   const missing: string[] = [];
   const warnings: string[] = [];
 
@@ -86,7 +104,55 @@ export function checkCapabilities(): CapabilityReport {
     return {
       verdict: 'blocked',
       brand,
+      platform,
+      blockReason: 'capability',
+      headline: 'Please use Google Chrome',
+      explanation: 'This page could not inspect your browser.',
       missing: ['No window object'],
+      warnings: [],
+      recordingMimeType: null,
+    };
+  }
+
+  // Hard platform gate, ahead of every capability check.
+  //
+  // Phones and tablets passed the capability checks in Phase 1 testing — iOS
+  // Safari answers isTypeSupported() affirmatively for a format it cannot
+  // usefully produce — and then cannot do the job regardless: an hour of
+  // 1080p30 local recording needs a machine that will not thermally throttle,
+  // will not suspend the tab in the background, and has gigabytes of free
+  // disk. No feature probe expresses that, so we gate on the platform.
+  if (platform.isMobile) {
+    return {
+      verdict: 'blocked',
+      brand,
+      platform,
+      blockReason: 'platform',
+      headline: 'Please join from a laptop or desktop using Chrome',
+      explanation:
+        `${platform.label} cannot record the high-quality local track this studio needs. ` +
+        'Phones and tablets throttle under load, suspend background tabs and cannot be trusted ' +
+        'with an hour of 1080p recording.',
+      missing: [],
+      warnings: [],
+      recordingMimeType: null,
+    };
+  }
+
+  // Engine gate. Desktop Safari and Firefox are blocked by name rather than by
+  // consequence, because isTypeSupported() is not trustworthy enough to be the
+  // only thing standing between a guest and an unusable recording.
+  if (brand.isSafari || brand.isFirefox) {
+    return {
+      verdict: 'blocked',
+      brand,
+      platform,
+      blockReason: 'engine',
+      headline: 'Please use Google Chrome',
+      explanation:
+        `${brand.label} cannot record the formats this studio produces. Chrome on macOS or ` +
+        'Windows is the tested setup; Edge, Brave and Arc also work.',
+      missing: [],
       warnings: [],
       recordingMimeType: null,
     };
@@ -138,5 +204,17 @@ export function checkCapabilities(): CapabilityReport {
   const verdict: GateVerdict =
     missing.length > 0 ? 'blocked' : warnings.length > 0 ? 'warn' : 'supported';
 
-  return { verdict, brand, missing, warnings, recordingMimeType: mime?.mimeType ?? null };
+  return {
+    verdict,
+    brand,
+    platform,
+    blockReason: missing.length > 0 ? 'capability' : null,
+    headline: 'Please use Google Chrome',
+    explanation:
+      'Studio records every participant locally in full quality, which needs browser features ' +
+      `${brand.label} does not provide.`,
+    missing,
+    warnings,
+    recordingMimeType: mime?.mimeType ?? null,
+  };
 }

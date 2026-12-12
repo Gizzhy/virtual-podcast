@@ -1,0 +1,455 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { doc, getDoc, onSnapshot } from 'firebase/firestore';
+import type { Room } from 'livekit-client';
+import { authedFetch } from '@/lib/auth';
+import { firestore } from '@/lib/firebase/client';
+import { paths } from '@/lib/firebase/schema';
+import { generateTrackId, slugify } from '@/lib/ids';
+import { onSignal, sendSignal, type ParticipantRecordingState } from '@/lib/livekit/signals';
+import type { CaptureStream, SettingsDrift } from '@/lib/media/capture';
+import { TrackRecorder } from '@/lib/recording/recorder';
+import {
+  assembleTrack,
+  deleteTrack,
+  findRecoverableTracks,
+  requestPersistentStorage,
+  storageEstimate,
+  updateTrack,
+  type LocalTrackRecord,
+  type StorageEstimate,
+} from '@/lib/recording/chunk-store';
+import type { Session } from '@/types';
+
+const STATUS_BROADCAST_MS = 3_000;
+
+export interface PeerStatus {
+  readonly identity: string;
+  readonly displayName: string;
+  readonly state: ParticipantRecordingState;
+  readonly chunks: number;
+  readonly bytes: number;
+  readonly drifts: number;
+  readonly error: string | null;
+  readonly updatedAt: number;
+}
+
+export interface RecordingController {
+  readonly sessionId: string | null;
+  readonly startedAtServer: number | null;
+  readonly localStartedAtEpoch: number | null;
+  readonly localState: ParticipantRecordingState;
+  readonly chunks: number;
+  readonly bytes: number;
+  readonly drifts: readonly SettingsDrift[];
+  readonly error: string | null;
+  readonly busy: boolean;
+  /** Status reported by everyone else over the data channel. */
+  readonly peers: readonly PeerStatus[];
+  readonly completedTracks: readonly LocalTrackRecord[];
+  readonly storage: StorageEstimate | null;
+  readonly persistentStorage: boolean;
+  readonly startRecording: () => Promise<void>;
+  readonly stopRecording: () => Promise<void>;
+  readonly downloadTrack: (trackId: string) => Promise<void>;
+  readonly discardTrack: (trackId: string) => Promise<void>;
+  readonly refreshTracks: () => Promise<void>;
+}
+
+interface Params {
+  readonly room: Room | null;
+  readonly capture: CaptureStream | null;
+  readonly roomId: string;
+  readonly participantUid: string;
+  readonly displayName: string;
+  readonly isHost: boolean;
+}
+
+/**
+ * Keeps this participant's local recording in step with the session.
+ *
+ * Two inputs drive it, and the split is deliberate:
+ *
+ *   data channel  — fast. A rec-start packet reaches everyone in one round
+ *                   trip, which is what keeps the tracks close together.
+ *   Firestore     — authoritative. A participant who was reconnecting, or who
+ *                   joined after recording began, never saw the packet. The
+ *                   room document's activeSessionId is watched continuously
+ *                   and reconciled against local state, so a missed packet
+ *                   costs a few seconds of track, not the whole track.
+ *
+ * Both paths funnel into ensureRecording/ensureStopped, which are idempotent
+ * and serialized, so arriving by both routes at once is harmless.
+ */
+export function useRecording(params: Params): RecordingController {
+  const { room, capture, roomId, participantUid, displayName, isHost } = params;
+
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [startedAtServer, setStartedAtServer] = useState<number | null>(null);
+  const [localStartedAtEpoch, setLocalStartedAtEpoch] = useState<number | null>(null);
+  const [localState, setLocalState] = useState<ParticipantRecordingState>('idle');
+  const [progress, setProgress] = useState({ chunks: 0, bytes: 0 });
+  const [drifts, setDrifts] = useState<readonly SettingsDrift[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [peerMap, setPeerMap] = useState<Record<string, PeerStatus>>({});
+  const [completedTracks, setCompletedTracks] = useState<readonly LocalTrackRecord[]>([]);
+  const [storage, setStorage] = useState<StorageEstimate | null>(null);
+  const [persistentStorage, setPersistentStorage] = useState(false);
+
+  const recorderRef = useRef<TrackRecorder | null>(null);
+  const trackIdRef = useRef<string | null>(null);
+  const busyRef = useRef(false);
+  const localStateRef = useRef<ParticipantRecordingState>('idle');
+  const sessionIdRef = useRef<string | null>(null);
+  const captureRef = useRef<CaptureStream | null>(null);
+
+  localStateRef.current = localState;
+  sessionIdRef.current = sessionId;
+  captureRef.current = capture;
+
+  const refreshTracks = useCallback(async () => {
+    const [tracks, estimate] = await Promise.all([
+      findRecoverableTracks(recorderRef.current ? (trackIdRef.current ?? undefined) : undefined),
+      storageEstimate(),
+    ]);
+    setCompletedTracks(tracks);
+    setStorage(estimate);
+  }, []);
+
+  useEffect(() => {
+    void (async () => {
+      setPersistentStorage(await requestPersistentStorage());
+      await refreshTracks();
+    })();
+  }, [refreshTracks]);
+
+  const ensureRecording = useCallback(
+    async (nextSessionId: string, nextStartedAtServer: number | null) => {
+      if (recorderRef.current || busyRef.current) return;
+      const currentCapture = captureRef.current;
+      if (!currentCapture) {
+        setError('Cannot record: the camera and microphone are not open.');
+        return;
+      }
+
+      busyRef.current = true;
+      setBusy(true);
+      setError(null);
+      setSessionId(nextSessionId);
+      setStartedAtServer(nextStartedAtServer);
+      setProgress({ chunks: 0, bytes: 0 });
+      setDrifts([]);
+
+      const trackId = generateTrackId();
+      trackIdRef.current = trackId;
+
+      try {
+        // Bookkeeping, not a gate: the security rules already let any room
+        // participant read the session, so a late joiner is recording within
+        // milliseconds whether or not this call succeeds.
+        void authedFetch('/api/sessions/register', {
+          method: 'POST',
+          body: JSON.stringify({ roomId, sessionId: nextSessionId }),
+        }).catch((cause: unknown) => console.warn('[recording] register failed', cause));
+
+        const recorder = new TrackRecorder(
+          currentCapture,
+          {
+            trackId,
+            sessionId: nextSessionId,
+            roomId,
+            participantUid,
+            displayName,
+            startedAtServer: nextStartedAtServer,
+          },
+          {
+            onState: setLocalState,
+            onProgress: setProgress,
+            onDrift: (drift) => setDrifts((previous) => [...previous, drift]),
+            onError: setError,
+          },
+        );
+        recorderRef.current = recorder;
+        await recorder.start();
+        setLocalStartedAtEpoch(Date.now());
+      } catch (cause) {
+        console.error('[recording] could not start', cause);
+        recorderRef.current?.dispose();
+        recorderRef.current = null;
+        trackIdRef.current = null;
+        setError(cause instanceof Error ? cause.message : 'Could not start recording');
+        setLocalState('error');
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    },
+    [displayName, participantUid, roomId],
+  );
+
+  const ensureStopped = useCallback(async () => {
+    const recorder = recorderRef.current;
+    if (!recorder || busyRef.current) return;
+
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const record = await recorder.stop();
+      recorderRef.current = null;
+      trackIdRef.current = null;
+      setLocalStartedAtEpoch(null);
+      if (record) setCompletedTracks((previous) => [record, ...previous.filter((t) => t.trackId !== record.trackId)]);
+      await refreshTracks();
+    } catch (cause) {
+      console.error('[recording] could not stop cleanly', cause);
+      setError(cause instanceof Error ? cause.message : 'Could not stop recording cleanly');
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }, [refreshTracks]);
+
+  // Fast path: start/stop packets over the data channel.
+  useEffect(() => {
+    if (!room) return;
+    return onSignal(room, ({ signal, fromIdentity, fromName }) => {
+      switch (signal.type) {
+        case 'rec-start':
+          void ensureRecording(signal.sessionId, signal.startedAtServer);
+          break;
+        case 'rec-stop':
+          if (sessionIdRef.current === null || sessionIdRef.current === signal.sessionId) {
+            void ensureStopped();
+          }
+          break;
+        case 'track-status':
+          setPeerMap((previous) => ({
+            ...previous,
+            [fromIdentity]: {
+              identity: fromIdentity,
+              displayName: signal.displayName || fromName,
+              state: signal.state,
+              chunks: signal.chunks,
+              bytes: signal.bytes,
+              drifts: signal.drifts,
+              error: signal.error,
+              updatedAt: Date.now(),
+            },
+          }));
+          break;
+      }
+    });
+  }, [room, ensureRecording, ensureStopped]);
+
+  // Authoritative path: the room document says whether a session is live.
+  useEffect(() => {
+    if (!room) return;
+    const unsubscribe = onSnapshot(
+      doc(firestore(), paths.rooms, roomId),
+      (snapshot) => {
+        const activeSessionId = snapshot.get('activeSessionId');
+
+        if (typeof activeSessionId === 'string' && activeSessionId.length > 0) {
+          if (recorderRef.current || busyRef.current) return;
+          void (async () => {
+            try {
+              const sessionSnap = await getDoc(doc(firestore(), paths.sessions, activeSessionId));
+              if (!sessionSnap.exists()) return;
+              const session = sessionSnap.data() as Partial<Session>;
+              if (session.state !== 'recording' && session.state !== 'countdown') return;
+              console.info('[recording] reconciling: session is live, starting locally');
+              await ensureRecording(activeSessionId, session.startedAtServer ?? null);
+            } catch (cause) {
+              console.warn('[recording] reconcile read failed', cause);
+            }
+          })();
+          return;
+        }
+
+        // No active session. Anything still running locally is stale.
+        if (recorderRef.current) {
+          console.info('[recording] reconciling: session ended, stopping locally');
+          void ensureStopped();
+        }
+      },
+      (cause) => console.warn('[recording] room listener failed', cause),
+    );
+    return unsubscribe;
+  }, [room, roomId, ensureRecording, ensureStopped]);
+
+  // Tell everyone else where we stand, so the host sees real per-person state.
+  useEffect(() => {
+    if (!room) return;
+    const broadcast = () => {
+      const activeSessionId = sessionIdRef.current;
+      const trackId = trackIdRef.current;
+      if (!activeSessionId || !trackId) return;
+      const snapshot = recorderRef.current?.progress ?? { chunks: 0, bytes: 0, drifts: 0 };
+      void sendSignal(room, {
+        v: 1,
+        type: 'track-status',
+        sentAt: Date.now(),
+        sessionId: activeSessionId,
+        trackId,
+        displayName,
+        state: localStateRef.current,
+        chunks: snapshot.chunks,
+        bytes: snapshot.bytes,
+        drifts: snapshot.drifts,
+        error: null,
+      }).catch((cause: unknown) => console.warn('[recording] status broadcast failed', cause));
+    };
+
+    broadcast();
+    const timer = setInterval(broadcast, STATUS_BROADCAST_MS);
+    return () => clearInterval(timer);
+  }, [room, displayName, localState]);
+
+  const startRecording = useCallback(async () => {
+    if (!room || !isHost || busyRef.current) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const response = await authedFetch('/api/sessions/start', {
+        method: 'POST',
+        body: JSON.stringify({ roomId }),
+      });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new Error(payload.error ?? `Could not start the session (${response.status})`);
+      }
+      const { session } = (await response.json()) as { session: Session };
+
+      // Broadcast before starting our own recorder: everyone else should not
+      // wait on our MediaRecorder spinning up.
+      await sendSignal(room, {
+        v: 1,
+        type: 'rec-start',
+        sentAt: Date.now(),
+        sessionId: session.id,
+        startedAtServer: session.startedAtServer ?? Date.now(),
+      });
+      setBusy(false);
+      await ensureRecording(session.id, session.startedAtServer ?? null);
+    } catch (cause) {
+      console.error('[recording] host start failed', cause);
+      setError(cause instanceof Error ? cause.message : 'Could not start recording');
+      setBusy(false);
+    }
+  }, [room, isHost, roomId, ensureRecording]);
+
+  const stopRecording = useCallback(async () => {
+    if (!room || !isHost) return;
+    const activeSessionId = sessionIdRef.current;
+    try {
+      if (activeSessionId) {
+        await sendSignal(room, {
+          v: 1,
+          type: 'rec-stop',
+          sentAt: Date.now(),
+          sessionId: activeSessionId,
+        });
+      }
+      await ensureStopped();
+      if (activeSessionId) {
+        const response = await authedFetch('/api/sessions/stop', {
+          method: 'POST',
+          body: JSON.stringify({ roomId, sessionId: activeSessionId }),
+        });
+        if (!response.ok) {
+          const payload = (await response.json().catch(() => ({}))) as { error?: string };
+          throw new Error(payload.error ?? `Could not close the session (${response.status})`);
+        }
+      }
+      setSessionId(null);
+      setStartedAtServer(null);
+    } catch (cause) {
+      console.error('[recording] host stop failed', cause);
+      setError(cause instanceof Error ? cause.message : 'Could not stop recording');
+    }
+  }, [room, isHost, roomId, ensureStopped]);
+
+  const downloadTrack = useCallback(
+    async (trackId: string) => {
+      const blob = await assembleTrack(trackId);
+      if (!blob) {
+        setError('There are no chunks stored for that recording.');
+        return;
+      }
+      const record = completedTracks.find((track) => track.trackId === trackId);
+      const name = record ? slugify(record.displayName) : 'track';
+      const extension = record?.extension ?? 'bin';
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `${name}-${record?.sessionId ?? 'session'}-${trackId}.${extension}`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      // Give the download a moment to start before revoking the URL.
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      await updateTrack(trackId, { exported: true });
+      await refreshTracks();
+    },
+    [completedTracks, refreshTracks],
+  );
+
+  const discardTrack = useCallback(
+    async (trackId: string) => {
+      await deleteTrack(trackId);
+      await refreshTracks();
+    },
+    [refreshTracks],
+  );
+
+  // Never let someone close the tab on top of a live recording, or on chunks
+  // they have not saved yet.
+  useEffect(() => {
+    const handler = (event: BeforeUnloadEvent) => {
+      const recording = localStateRef.current === 'recording' || recorderRef.current !== null;
+      const unsaved = completedTracks.some((track) => !track.exported);
+      if (!recording && !unsaved) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handler);
+    return () => window.removeEventListener('beforeunload', handler);
+  }, [completedTracks]);
+
+  // Stop the recorder if the component goes away, so the final chunk is not lost.
+  useEffect(() => {
+    return () => {
+      recorderRef.current?.dispose();
+      recorderRef.current = null;
+    };
+  }, []);
+
+  const peers = useMemo(
+    () =>
+      Object.values(peerMap).sort((a, b) => a.displayName.localeCompare(b.displayName)),
+    [peerMap],
+  );
+
+  return {
+    sessionId,
+    startedAtServer,
+    localStartedAtEpoch,
+    localState,
+    chunks: progress.chunks,
+    bytes: progress.bytes,
+    drifts,
+    error,
+    busy,
+    peers,
+    completedTracks,
+    storage,
+    persistentStorage,
+    startRecording,
+    stopRecording,
+    downloadTrack,
+    discardTrack,
+    refreshTracks,
+  };
+}
