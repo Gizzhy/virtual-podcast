@@ -36,6 +36,7 @@ export function RoomClient({ roomId }: { roomId: string }) {
 
   const [displayName, setDisplayName] = useState('');
   const [headphonesConfirmed, setHeadphonesConfirmed] = useState(false);
+  const [micCheckSkipped, setMicCheckSkipped] = useState(false);
 
   const [capture, setCapture] = useState<CaptureStream | null>(null);
   const [captureError, setCaptureError] = useState<CaptureError | null>(null);
@@ -281,6 +282,7 @@ export function RoomClient({ roomId }: { roomId: string }) {
         onLeave={() => void handleLeave()}
         recording={recording}
         clock={clock}
+        micLevel={micLevel}
       />
     );
   }
@@ -302,6 +304,8 @@ export function RoomClient({ roomId }: { roomId: string }) {
       onSelectAudio={(id) => void acquire(videoDeviceId, id)}
       headphonesConfirmed={headphonesConfirmed}
       onHeadphonesConfirmedChange={setHeadphonesConfirmed}
+      micCheckSkipped={micCheckSkipped}
+      onSkipMicCheck={() => setMicCheckSkipped(true)}
       onRetry={() => void acquire(videoDeviceId, audioDeviceId)}
       onJoin={() => void handleJoin()}
       joining={joining || studio.status === 'connecting'}

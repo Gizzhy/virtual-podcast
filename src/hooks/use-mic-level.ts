@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { CAPTURE } from '@/lib/capture-config';
 import { assessMicLevel, MIC_LEVELS, type MicAssessment } from '@/lib/media/microphone';
+import { observePeak, robustPeakDb, EMPTY_PEAKS } from '@/lib/media/mic-check';
 
 export interface MicLevel {
   /** 0..1, perceptual-ish (RMS mapped from dBFS). */
@@ -17,11 +18,19 @@ export interface MicLevel {
   readonly sessionPeakDb: number;
   /** Milliseconds of audio above the signal floor. */
   readonly speechMs: number;
+  /**
+   * Separate runs of clipping seen since this microphone was opened.
+   *
+   * Counted as edges, not frames: one loud word is one event, not forty.
+   */
+  readonly clipEvents: number;
   /** What to tell the person about all that. */
   readonly assessment: MicAssessment;
 }
 
 const FLOOR_DB = -60;
+/** A sample this close to full scale has been truncated. */
+const CLIP_SAMPLE = 0.999;
 const PEAK_DECAY_PER_SECOND = 0.6;
 
 const SILENT: MicLevel = {
@@ -31,6 +40,7 @@ const SILENT: MicLevel = {
   clipping: false,
   sessionPeakDb: FLOOR_DB,
   speechMs: 0,
+  clipEvents: 0,
   assessment: assessMicLevel({ sessionPeakDb: FLOOR_DB, speechMs: 0, clipping: false }),
 };
 
@@ -66,9 +76,16 @@ export function useMicLevel(track: MediaStreamTrack | null): MicLevel {
     let seenSignal = false;
     // Never decays. A rolling peak dips in every pause, so a verdict built on
     // one would flicker between "fine" and "too quiet" while somebody breathes.
-    let sessionPeakDb = FLOOR_DB;
+    //
+    // Kept as the top TWO frame peaks, and reported as the second. One
+    // session stored +13.8 dBFS from a single frame while the recording
+    // peaked at -5.46 and clipped nowhere; discarding the highest reading
+    // costs nothing real at sixty frames a second and makes a lone glitch
+    // unable to define the whole session.
+    let peaks = EMPTY_PEAKS;
     let speechMs = 0;
-    let clippedEver = false;
+    let clipEvents = 0;
+    let clippingLastFrame = false;
 
     const tick = () => {
       frame = requestAnimationFrame(tick);
@@ -95,9 +112,15 @@ export function useMicLevel(track: MediaStreamTrack | null): MicLevel {
       // The sample peak, not the RMS: it is what decides headroom, and it is
       // what the recording will be judged on later.
       const peakDb = absPeak > 0 ? 20 * Math.log10(absPeak) : FLOOR_DB;
-      if (peakDb > sessionPeakDb) sessionPeakDb = peakDb;
+      peaks = observePeak(peaks, peakDb);
+      const sessionPeakDb = Math.max(FLOOR_DB, robustPeakDb(peaks.highest, peaks.secondHighest));
       if (peakDb > MIC_LEVELS.signalFloorDb) speechMs += elapsed * 1_000;
-      if (absPeak >= 0.999) clippedEver = true;
+
+      // Edges, not frames: a clipping word spans dozens of frames and is one
+      // thing that happened.
+      const clippingNow = absPeak >= CLIP_SAMPLE;
+      if (clippingNow && !clippingLastFrame) clipEvents += 1;
+      clippingLastFrame = clippingNow;
 
       if (level > 0.08) seenSignal = true;
 
@@ -105,10 +128,17 @@ export function useMicLevel(track: MediaStreamTrack | null): MicLevel {
         level,
         peak: Math.max(0, peakRef.current),
         hasSignal: seenSignal,
-        clipping: absPeak >= 0.999,
+        clipping: clippingNow,
         sessionPeakDb,
         speechMs,
-        assessment: assessMicLevel({ sessionPeakDb, speechMs, clipping: clippedEver }),
+        clipEvents,
+        // One clipping frame is a peak; the verdict waits for a second event,
+        // for the same reason the session peak discards its highest reading.
+        assessment: assessMicLevel({
+          sessionPeakDb,
+          speechMs,
+          clipping: clipEvents >= 2,
+        }),
       });
     };
 

@@ -96,6 +96,11 @@ import { parseDuration } from './lib/duration';
 import { ffmpegBinary, resolveFfmpeg, useFfmpeg } from './lib/ffmpeg-path';
 import { BUNDLED_FONT, renderLabelPng, useLabelFont } from './lib/label-png';
 import { LABEL_APPEARANCE, scaleAppearance } from '../src/lib/render/labels';
+import {
+  eventSeconds,
+  ClipTracker,
+  type ClipSummary,
+} from '../src/lib/render/clipping';
 import type { RecordingTrack } from '../src/types';
 import { r2Bucket, r2Client } from '../src/lib/r2';
 import { loadSession } from '../src/lib/firebase/sessions-admin';
@@ -810,6 +815,47 @@ async function renderGrid(
  * reference, because noise reduction and compression are judgement calls and a
  * judgement call should never be the only copy.
  */
+/**
+ * Scan a written track for clipping, by decoding it rather than trusting a
+ * number measured in a browser three hours earlier.
+ *
+ * ffmpeg decodes to raw mono s16 on stdout and the samples are scanned as
+ * they arrive, so a sixty-minute track costs no more memory than a short one.
+ */
+async function scanClipping(wav: string, sampleRate = 48_000): Promise<ClipSummary> {
+  const tracker = new ClipTracker(sampleRate);
+  const child = spawn(
+    ffmpegBinary(),
+    ['-v', 'error', '-i', wav, '-f', 's16le', '-ac', '1', '-ar', String(sampleRate), '-'],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+
+  let leftover: Buffer = Buffer.alloc(0);
+  child.stdout.on('data', (chunk: Buffer) => {
+    const buffer = leftover.length > 0 ? Buffer.concat([leftover, chunk]) : chunk;
+    // A 16-bit sample can straddle two chunks; carry the odd byte over.
+    const usable = buffer.length - (buffer.length % 2);
+    for (let offset = 0; offset < usable; offset += 2) {
+      tracker.add(buffer.readInt16LE(offset) / 32_768);
+    }
+    leftover = usable === buffer.length ? Buffer.alloc(0) : buffer.subarray(usable);
+  });
+
+  let stderr = '';
+  child.stderr.on('data', (chunk: Buffer) => {
+    stderr += chunk.toString();
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', (code) =>
+      code === 0 ? resolve() : reject(new Error(`scanning ${path.basename(wav)}: ${stderr}`)),
+    );
+  });
+
+  return tracker.summary();
+}
+
 /** SHA-256 of a file, streamed so a 300 MB recording never lands in memory. */
 async function hashFile(file: string): Promise<string> {
   const hash = createHash('sha256');
@@ -937,6 +983,72 @@ async function enhanceTrack(
   };
 }
 
+/**
+ * What the recorded audio actually contains, which outranks what the browser
+ * reported about it.
+ *
+ * The browser figure is kept in view rather than dropped, because when the
+ * two disagree badly that is itself worth knowing -- and it is what stops a
+ * phantom reading from sending somebody to change settings that were fine.
+ */
+function clippingLines(clip: ClipSummary, reportedDb: number | null): string[] {
+  const lines: string[] = [];
+  const peak = Number.isFinite(clip.peakDb) ? `${clip.peakDb.toFixed(1)} dBFS` : 'silence';
+  const headroom = Number.isFinite(clip.peakDb) ? ` (${(-clip.peakDb).toFixed(1)} dB of headroom)` : '';
+
+  if (clip.verdict === 'none') {
+    lines.push(`  recorded audio peaks at ${peak}${headroom}, nothing clipped`);
+    if (reportedDb !== null && trackIsClipped(reportedDb)) {
+      lines.push(
+        `  *** NOTE: the browser reported ${reportedDb.toFixed(1)} dBFS but the recording ` +
+          `peaks at ${peak} and has no saturated samples.`,
+        '      Trust the recording. Do not change your input level on the strength of ' +
+          'the browser figure.',
+      );
+    }
+    return lines;
+  }
+
+  const share = ((clip.clippedSamples / Math.max(1, clip.totalSamples)) * 100).toFixed(4);
+  const label = clip.verdict === 'sustained' ? '*** CLIPPED TRACK' : '*** CLIPPING';
+  lines.push(
+    `${label}: ${clip.clippedSamples} saturated samples (${share}% of the track) in ` +
+      `${clip.events.length} event(s); recorded peak ${peak}.`,
+  );
+
+  // Where they are, so it can be listened to rather than guessed about.
+  const worst = [...clip.events]
+    .sort((a, b) => b.samples - a.samples)
+    .slice(0, 6);
+  for (const event of worst) {
+    const { atSeconds, durationMs } = eventSeconds(event, clip.sampleRate);
+    lines.push(
+      `      ${formatMs(atSeconds * 1000)} for ${durationMs.toFixed(1)}ms ` +
+        `(${event.samples} samples)`,
+    );
+  }
+  if (clip.events.length > worst.length) {
+    lines.push(`      ... and ${clip.events.length - worst.length} more`);
+  }
+
+  if (clip.verdict === 'isolated') {
+    lines.push(
+      '      Isolated, and short. This reads as a knock, a cough or the microphone ' +
+        'being handled, not as a level that needs changing.',
+    );
+  } else if (clip.verdict === 'occasional') {
+    lines.push(
+      '      Occasional. Worth a few dB off the input if it happens again next time.',
+    );
+  } else {
+    lines.push(
+      `      Sustained, longest ${clip.longestEventMs.toFixed(0)}ms. The input level was ` +
+        'too high; this cannot be repaired afterwards.',
+    );
+  }
+  return lines;
+}
+
 /** One line for the console, while the render runs. */
 function describeEnhancement(result: EnhanceResult): string {
   const speech = `${result.speech.speechSeconds.toFixed(1)}s speech`;
@@ -1014,6 +1126,7 @@ function buildReport(
   sample: { readonly startMs: number; readonly sessionMs: number } | null = null,
   enhancement: ReadonlyMap<string, EnhanceResult> = new Map(),
   sources: ReadonlyMap<string, { readonly r2Key: string; readonly sha256: string }> = new Map(),
+  clipping: ReadonlyMap<string, ClipSummary> = new Map(),
 ): string {
   const lines: string[] = [];
   lines.push(`Session ${plan.sessionId}`);
@@ -1040,9 +1153,8 @@ function buildReport(
       lines.push('  microphone level: not measured (recorded before levels were tracked)');
     } else if (trackIsClipped(participant.micPeakDb)) {
       lines.push(
-        `  *** CLIPPED TRACK: microphone peaked at ${participant.micPeakDb.toFixed(1)} dBFS, ` +
-          'at or above full scale. Samples were lost on the way in and cannot be ' +
-          'recovered; the input level was too high at the interface.',
+        `  microphone reported ${participant.micPeakDb.toFixed(1)} dBFS in the browser, ` +
+          'at or above full scale',
       );
     } else if (trackIsQuiet(participant.micPeakDb)) {
       lines.push(
@@ -1053,6 +1165,8 @@ function buildReport(
     } else {
       lines.push(`  microphone peaked at ${participant.micPeakDb.toFixed(1)} dBFS`);
     }
+    const clip = clipping.get(participant.slug);
+    if (clip) lines.push(...clippingLines(clip, participant.micPeakDb));
     const enhanced = enhancement.get(participant.slug);
     if (enhanced) lines.push(...enhancementLines(enhanced));
     lines.push(
@@ -1519,6 +1633,25 @@ async function main(): Promise<void> {
   }
 
   const reportPath = path.join(options.outDir, 'report.txt');
+  // Scan what was actually written, not what a browser said at the time.
+  const clipping = new Map<string, ClipSummary>();
+  for (const participant of renderable) {
+    const wav = path.join(options.outDir, 'tracks', `${participant.slug}.wav`);
+    try {
+      const summary = await scanClipping(wav, geometry.sampleRate);
+      clipping.set(participant.slug, summary);
+      if (summary.verdict !== 'none') {
+        console.log(
+          `${YELLOW}  ${participant.slug}: ${summary.clippedSamples} clipped sample(s) in ` +
+            `${summary.events.length} event(s)${RESET}`,
+        );
+      }
+    } catch (error) {
+      console.log(`${DIM}  could not scan ${participant.slug} for clipping: ` +
+        `${(error as Error).message}${RESET}`);
+    }
+  }
+
   const sources = new Map<string, { r2Key: string; sha256: string }>();
   for (const track of usable) {
     const digest = hashes.get(track.id);
@@ -1526,7 +1659,7 @@ async function main(): Promise<void> {
   }
 
   const report = buildReport(
-    plan, timeline.originServer, written, sizes, canvases, sample, enhancement, sources);
+    plan, timeline.originServer, written, sizes, canvases, sample, enhancement, sources, clipping);
   await writeFile(reportPath, `${report}\n`, 'utf8');
   console.log(`\n${report}`);
   console.log(`\n${GREEN}Done.${RESET} Report written to ${reportPath}`);

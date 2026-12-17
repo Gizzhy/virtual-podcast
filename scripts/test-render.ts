@@ -37,6 +37,13 @@ import {
 } from '../src/lib/render/audio';
 import { parseDuration } from './lib/duration';
 import {
+  classifyClipping,
+  eventSeconds,
+  ClipTracker,
+  CLIP_CEILING_DB,
+  MIN_CLIP_RUN,
+} from '../src/lib/render/clipping';
+import {
   decideGain,
   parseSilenceSeconds,
   speechGateStages,
@@ -1065,6 +1072,91 @@ async function main(): Promise<void> {
     }).join(',');
     check('chain: a no-speech track is cleaned but not normalised',
       !unnormalised.includes('loudnorm') && unnormalised.includes('highpass'));
+  }
+
+  // ── Clipping, measured from the audio ───────────────────────────────────
+  //
+  // A track was flagged as clipped on a browser reading of +13.8 dBFS when
+  // the recording peaked at -5.46 and had not one saturated sample. The flag
+  // sent somebody to change system settings to fix nothing.
+  {
+    const RATE = 48_000;
+    const ceiling = Math.pow(10, CLIP_CEILING_DB / 20);
+    const feed = (values: readonly number[]) => {
+      const tracker = new ClipTracker(RATE);
+      for (const value of values) tracker.add(value);
+      return tracker.summary();
+    };
+    const quiet = (count: number) => new Array<number>(count).fill(0.2);
+    const pinned = (count: number) => new Array<number>(count).fill(1);
+
+    const clean = feed(quiet(RATE));
+    check('clip: ordinary audio has no events', clean.verdict === 'none' && clean.events.length === 0);
+    check('clip: and its peak is reported', Math.abs(clean.peakDb - -13.979) < 0.01,
+      String(clean.peakDb));
+    check('clip: digital silence does not read as 0 dBFS',
+      feed(quiet(10).map(() => 0)).peakDb === Number.NEGATIVE_INFINITY);
+
+    // A single sample at the ceiling is a loud peak, not lost audio. This
+    // matters: the browser figure came from exactly one reading.
+    const lone = feed([...quiet(100), 1, ...quiet(100)]);
+    check('clip: one sample at the ceiling is not clipping', lone.verdict === 'none',
+      JSON.stringify(lone.events));
+    check('clip: but its peak is still reported as full scale', lone.peakDb === 0);
+    check('clip: a run shorter than the minimum is not clipping',
+      feed([...quiet(100), ...pinned(MIN_CLIP_RUN - 1), ...quiet(100)]).events.length === 0);
+    check('clip: a run at the minimum is',
+      feed([...quiet(100), ...pinned(MIN_CLIP_RUN), ...quiet(100)]).events.length === 1);
+
+    // Just under the ceiling is loud, not clipped.
+    check('clip: -0.2 dBFS is loud, not clipped',
+      feed([...quiet(10), ...new Array<number>(50).fill(Math.pow(10, -0.2 / 20)), ...quiet(10)])
+        .verdict === 'none');
+    check('clip: the ceiling itself counts',
+      feed([...quiet(10), ...new Array<number>(50).fill(ceiling), ...quiet(10)]).events.length === 1);
+    check('clip: negative peaks clip too, not just positive ones',
+      feed([...quiet(10), ...new Array<number>(50).fill(-1), ...quiet(10)]).events.length === 1);
+
+    // Runs close together are one event: a clipping voice saturates on most
+    // of a syllable, and counting every half-cycle would report thousands.
+    const syllable: number[] = [...quiet(10)];
+    for (let burst = 0; burst < 8; burst += 1) {
+      syllable.push(...pinned(10), ...quiet(20));
+    }
+    const grouped = feed(syllable);
+    check('clip: runs within the gap are one event', grouped.events.length === 1,
+      `${grouped.events.length} events`);
+    check('clip: and the event counts every saturated sample in it',
+      grouped.events[0]?.samples === 80, String(grouped.events[0]?.samples));
+
+    const apart = feed([...quiet(10), ...pinned(10), ...quiet(RATE), ...pinned(10), ...quiet(10)]);
+    check('clip: a second apart is two events', apart.events.length === 2);
+
+    // Where they are, so somebody can listen rather than guess.
+    const located = feed([...quiet(RATE), ...pinned(480), ...quiet(100)]);
+    const at = located.events[0] ? eventSeconds(located.events[0], RATE) : null;
+    check('clip: an event reports when it happened',
+      at !== null && Math.abs(at.atSeconds - 1) < 1e-9, String(at?.atSeconds));
+    check('clip: and how long it lasted',
+      at !== null && Math.abs(at.durationMs - 10) < 1e-9, String(at?.durationMs));
+
+    // The verdicts, which decide what the report tells somebody to do.
+    const ev = (samples: number): { startSample: number; endSample: number; samples: number } =>
+      ({ startSample: 0, endSample: samples - 1, samples });
+    check('verdict: nothing is none', classifyClipping([], 0) === 'none');
+    check('verdict: one short event is isolated -- a cough, not a level problem',
+      classifyClipping([ev(10)], 0.002) === 'isolated');
+    check('verdict: four short events are occasional',
+      classifyClipping([ev(10), ev(10), ev(10), ev(10)], 0.002) === 'occasional');
+    check('verdict: one long event is sustained',
+      classifyClipping([ev(5_000)], 0.1) === 'sustained');
+    check('verdict: many events are sustained however short each one is',
+      classifyClipping(new Array(25).fill(ev(10)), 0.002) === 'sustained');
+
+    // An event still open when the audio ends must not be lost.
+    const toEnd = feed([...quiet(10), ...pinned(500)]);
+    check('clip: an event running to the end of the track is still counted',
+      toEnd.events.length === 1 && toEnd.events[0]?.samples === 500);
   }
 
   // ── Labels ──────────────────────────────────────────────────────────────

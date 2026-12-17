@@ -769,7 +769,7 @@ planned segment must not be. A filter graph that runs without error but places
 somebody two seconds out produces a file that plays perfectly and is useless,
 and only measuring the result catches it. Needs ffmpeg on your PATH.
 
-`npm test` runs every offline suite: **392 assertions**, no network and no
+`npm test` runs every offline suite: **444 assertions**, no network and no
 ffmpeg. `npm run test:all` adds the ffmpeg one.
 
 `npm run test:render` also draws real label PNGs, because a label that measures
@@ -901,10 +901,24 @@ Two decisions worth knowing:
   cannot be missed once seen. A real session stored +13.8 dBFS and would have
   read merely "Hot" if only the flag had been consulted.
 
-**The meter cannot warn about a microphone it has never heard.** Nothing
-currently requires anyone to speak before they join — the gate is the
-headphone checkbox — so a quiet or clipped input can walk straight past a
-working warning. That is a gap in the flow rather than in the measurement.
+### The check before Join
+
+The meter cannot warn about a microphone it has never heard, and nothing used
+to ask. So the green room now asks for **three seconds of speech** — *"Say a
+sentence to test your mic."* — with a progress bar and a visible **Skip**.
+
+**Nothing is a hard block.** One cough should never lock somebody out of their
+own session, and a person who knows their setup should not have to argue with
+a meter. Clipping and too-quiet both show the problem and the fix, and the
+button becomes *"Enter the studio anyway"*. Skipping releases Join at once but
+does not hide a problem already found.
+
+Clipping is reported **before** the three seconds are up. It is the one fault
+that cannot be repaired, so waiting to mention it only means more of it.
+
+During recording, repeated clipping — three events or more — shows a small
+warning. Only clipping: being a little quiet is repairable afterwards and is
+not worth a message on screen while somebody is presenting.
 
 ### Bluetooth headset microphones
 
@@ -933,6 +947,47 @@ participant's entry with:
 ```
 *** QUIET TRACK: microphone peaked at -42.0 dBFS, below -30. ***
 ```
+
+### The recording outranks the meter
+
+A track was once flagged as clipped on a browser reading of **+13.8 dBFS**.
+The recording peaked at **−5.46 dBFS** and contained **not one saturated
+sample** in three minutes. The flag was about to send somebody to change
+system audio settings to fix a problem that did not exist.
+
+So the render no longer takes the browser's word for it. It decodes each
+written track and reports what is actually in it: how many samples are
+saturated, how many separate events, and when they happened. A measurement
+taken from a live stream through an `AnalyserNode` is a report about a moment;
+the file is evidence.
+
+```
+  recorded audio peaks at -8.1 dBFS (8.1 dB of headroom), nothing clipped
+  *** NOTE: the browser reported 13.8 dBFS but the recording peaks at -8.1 dBFS
+      and has no saturated samples.
+      Trust the recording. Do not change your input level on the strength of
+      the browser figure.
+```
+
+Three things make the detector say something useful rather than something
+alarming:
+
+- **A lone sample at the ceiling is not clipping.** Clipping flattens the top
+  of a waveform, so it appears as consecutive samples pinned there; the
+  minimum run is 3.
+- **Runs within 50 ms are one event.** A clipping voice saturates on most of a
+  syllable, and counting every half-cycle would report thousands of events for
+  one loud word.
+- **The verdict decides the advice.** One short event is `isolated` — a knock,
+  a cough, the mic being handled — and explicitly *not* a reason to change
+  your gain. Four or more is `occasional`. One long event, or twenty, is
+  `sustained` and means the level is wrong.
+
+The browser figure was made robust too: the session peak is now the
+**second-highest** frame reading rather than the highest. Discarding the
+single loudest frame costs nothing real at sixty frames a second — a genuine
+peak recurs — and it is exactly what stops one frame of nonsense defining a
+whole session.
 
 The other end is flagged too. A track that peaked at or above 0 dBFS was
 clipped on the way in, and unlike a quiet track it cannot be repaired:

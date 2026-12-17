@@ -11,6 +11,7 @@ import {
 import type { DeviceList } from '@/lib/media/capture';
 import { MicMeter } from './mic-meter';
 import type { MicLevel } from '@/hooks/use-mic-level';
+import { evaluateMicCheck } from '@/lib/media/mic-check';
 import { Button, Field, Notice, Panel, Select, Spinner, StatRow, TextInput } from './ui';
 
 export interface GreenRoomProps {
@@ -28,6 +29,8 @@ export interface GreenRoomProps {
   readonly onSelectVideo: (deviceId: string) => void;
   readonly onSelectAudio: (deviceId: string) => void;
   readonly headphonesConfirmed: boolean;
+  readonly micCheckSkipped: boolean;
+  readonly onSkipMicCheck: () => void;
   readonly onHeadphonesConfirmedChange: (value: boolean) => void;
   readonly onRetry: () => void;
   readonly onJoin: () => void;
@@ -51,6 +54,8 @@ export function GreenRoom(props: GreenRoomProps) {
     onSelectVideo,
     onSelectAudio,
     headphonesConfirmed,
+    micCheckSkipped,
+    onSkipMicCheck,
     onHeadphonesConfirmedChange,
     onRetry,
     onJoin,
@@ -75,7 +80,9 @@ export function GreenRoom(props: GreenRoomProps) {
   const infos = notes.filter((note) => note.tone === 'info');
   const bitrates = capture ? recordingBitratesFor(capture.report) : null;
   const nameOk = displayName.trim().length >= 2;
-  const canJoin = Boolean(capture) && nameOk && headphonesConfirmed && !joining;
+  const micCheck = evaluateMicCheck(micLevel.assessment, micLevel.speechMs, micCheckSkipped);
+  const canJoin =
+    Boolean(capture) && nameOk && headphonesConfirmed && !joining && !micCheck.holdsJoin;
 
   return (
     <div className="mx-auto max-w-5xl px-6 py-10">
@@ -194,6 +201,43 @@ export function GreenRoom(props: GreenRoomProps) {
             </Field>
 
             <MicMeter level={micLevel} />
+
+            {micCheck.prompt ? (
+              <div className="space-y-2 rounded-lg border border-ink-700 bg-ink-800 p-3">
+                <div className="flex items-baseline justify-between gap-3">
+                  <p className="text-sm font-medium text-white">{micCheck.prompt}</p>
+                  <button
+                    type="button"
+                    onClick={onSkipMicCheck}
+                    className="shrink-0 text-xs text-ink-400 underline underline-offset-2 hover:text-ink-200"
+                  >
+                    Skip
+                  </button>
+                </div>
+                <div
+                  className="h-1 overflow-hidden rounded-full bg-ink-700"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(micCheck.progress * 100)}
+                  aria-label="Microphone check progress"
+                >
+                  <div
+                    className="h-full rounded-full bg-[var(--color-accent)] transition-[width] duration-200"
+                    style={{ width: `${micCheck.progress * 100}%` }}
+                  />
+                </div>
+              </div>
+            ) : null}
+
+            {micCheck.warning ? (
+              <Notice
+                tone={micLevel.assessment.verdict === 'clipping' ? 'error' : 'warn'}
+                title={micCheck.warning.text}
+              >
+                <p>{micCheck.warning.remedy}</p>
+              </Notice>
+            ) : null}
           </Panel>
 
           <Panel className="space-y-3">
@@ -283,7 +327,7 @@ export function GreenRoom(props: GreenRoomProps) {
           ) : null}
 
           <Button className="w-full" onClick={onJoin} disabled={!canJoin}>
-            {joining ? 'Connecting…' : 'Enter the studio'}
+            {joining ? 'Connecting…' : micCheck.joinLabel}
           </Button>
           {!canJoin && !joining ? (
             <p className="text-center text-xs text-ink-400">
@@ -291,7 +335,9 @@ export function GreenRoom(props: GreenRoomProps) {
                 ? 'Waiting for camera and microphone access.'
                 : !nameOk
                   ? 'Enter your name to continue.'
-                  : 'Confirm you are wearing headphones to continue.'}
+                  : !headphonesConfirmed
+                    ? 'Confirm you are wearing headphones to continue.'
+                    : 'Say a sentence so we can check your microphone, or skip the check.'}
             </p>
           ) : null}
         </div>

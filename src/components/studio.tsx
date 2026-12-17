@@ -6,6 +6,8 @@ import type { SettingsDrift } from '@/lib/media/capture';
 import type { CaptureStream } from '@/lib/media/capture';
 import type { RecordingController } from '@/hooks/use-recording';
 import type { ClockSync } from '@/hooks/use-clock-offset';
+import type { MicLevel } from '@/hooks/use-mic-level';
+import { recordingClipWarning, shouldWarnWhileRecording } from '@/lib/media/mic-check';
 import { VideoGrid } from './video-grid';
 import { RecIndicator } from './rec-indicator';
 import { HostRecordingControls, LocalRecordingPanel } from './recording-controls';
@@ -23,6 +25,7 @@ export interface StudioProps {
   readonly onToggleCamera: () => void;
   readonly onLeave: () => void;
   readonly recording: RecordingController;
+  readonly micLevel: MicLevel;
   readonly clock: ClockSync;
 }
 
@@ -106,9 +109,18 @@ export function Studio(props: StudioProps) {
     onLeave,
     recording,
     clock,
+    micLevel,
   } = props;
 
   const isRecording = recording.localState === 'recording' || recording.localState === 'starting';
+
+  // Only clipping interrupts somebody mid-session. Being a little quiet can
+  // be repaired afterwards and is not worth a message on screen while they
+  // are presenting; clipping cannot be repaired, so the sooner they know the
+  // less of it there is.
+  const clipWarning = shouldWarnWhileRecording(micLevel.clipEvents, isRecording)
+    ? recordingClipWarning(micLevel.clipEvents)
+    : null;
 
   return (
     <RoomContext.Provider value={room}>
@@ -141,6 +153,14 @@ export function Studio(props: StudioProps) {
             </Button>
           </div>
         </header>
+
+        {clipWarning ? (
+          <div className="mb-4">
+            <Notice tone="warn" title={clipWarning.text}>
+              <p>{clipWarning.remedy}</p>
+            </Notice>
+          </div>
+        ) : null}
 
         {!recording.safeToLeave &&
         recording.uploadState === 'uploading' &&

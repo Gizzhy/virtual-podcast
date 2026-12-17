@@ -17,6 +17,15 @@ import {
   looksLikeHeadsetMic,
   MIC_LEVELS,
 } from '../src/lib/media/microphone';
+import {
+  evaluateMicCheck,
+  observePeak,
+  recordingClipWarning,
+  robustPeakDb,
+  shouldWarnWhileRecording,
+  EMPTY_PEAKS,
+  MIC_CHECK,
+} from '../src/lib/media/mic-check';
 
 const GREEN = '\u001b[32m';
 const RED = '\u001b[31m';
@@ -176,6 +185,108 @@ function main(): void {
       warning.remedy);
     check('and does not tell them to take the headphones off',
       !/remove|take off/i.test(warning.remedy));
+  }
+
+  // ── The green room check ────────────────────────────────────────────────
+  //
+  // The meter worked perfectly and a session was still recorded without
+  // anyone looking at their level, because nothing ever asked them to speak.
+  {
+    const assess = (peak: number, speech: number, clipping = false) =>
+      assessMicLevel({ sessionPeakDb: peak, speechMs: speech, clipping });
+
+    const cold = evaluateMicCheck(assess(-60, 0), 0, false);
+    check('check: it asks for speech before Join is available', cold.holdsJoin);
+    check('check: with the wording asked for', cold.prompt === 'Say a sentence to test your mic.',
+      cold.prompt ?? '');
+    check('check: and nothing is reported before anything was heard', cold.warning === null);
+
+    const half = evaluateMicCheck(assess(-12, 1_500), 1_500, false);
+    check('check: partway through it still holds', half.holdsJoin);
+    check('check: and shows how far along it is', Math.abs(half.progress - 0.5) < 1e-9,
+      String(half.progress));
+
+    const good = evaluateMicCheck(assess(-12, MIC_CHECK.requiredSpeechMs), MIC_CHECK.requiredSpeechMs, false);
+    check('check: a good level releases Join', !good.holdsJoin);
+    check('check: with nothing to warn about', good.warning === null);
+    check('check: and the ordinary label', good.joinLabel === 'Enter the studio', good.joinLabel);
+
+    // No hard blocks. One cough must never lock somebody out of a session.
+    const quiet = evaluateMicCheck(assess(-45, MIC_CHECK.requiredSpeechMs), MIC_CHECK.requiredSpeechMs, false);
+    check('check: a quiet mic warns but does not block', !quiet.holdsJoin && quiet.warning !== null);
+    check('check: and the button says so', quiet.joinLabel === 'Enter the studio anyway',
+      quiet.joinLabel);
+    check('check: the warning carries the fix',
+      /system sound settings/.test(quiet.warning?.remedy ?? ''), quiet.warning?.remedy ?? '');
+
+    const clipped = evaluateMicCheck(assess(-2, MIC_CHECK.requiredSpeechMs, true), MIC_CHECK.requiredSpeechMs, false);
+    check('check: clipping warns but still does not block', !clipped.holdsJoin);
+    check('check: and says how to fix it',
+      /turn your input gain down/i.test(clipped.warning?.remedy ?? ''), clipped.warning?.remedy ?? '');
+
+    // Clipping is worth saying at once: waiting three seconds to mention the
+    // one unrepairable fault only means three more seconds of it.
+    const clippedEarly = evaluateMicCheck(assess(-2, 300, true), 300, false);
+    check('check: clipping is reported before the check finishes',
+      clippedEarly.warning !== null && clippedEarly.holdsJoin);
+    check('check: a merely quiet reading waits until there is enough evidence',
+      evaluateMicCheck(assess(-45, 300), 300, false).warning === null);
+
+    const skipped = evaluateMicCheck(assess(-60, 0), 0, true);
+    check('check: Skip releases Join immediately', !skipped.holdsJoin);
+    check('check: and stops asking', skipped.prompt === null);
+    const skippedBad = evaluateMicCheck(assess(-45, MIC_CHECK.requiredSpeechMs), MIC_CHECK.requiredSpeechMs, true);
+    check('check: but skipping does not hide a problem already found',
+      skippedBad.warning !== null);
+  }
+
+  // ── Clipping while recording ────────────────────────────────────────────
+  {
+    check('recording: one clip does not interrupt anybody', !shouldWarnWhileRecording(1, true));
+    check('recording: two do not either', !shouldWarnWhileRecording(2, true));
+    check('recording: repeated clipping does',
+      shouldWarnWhileRecording(MIC_CHECK.clipEventsForWarning, true));
+    check('recording: and never when not recording',
+      !shouldWarnWhileRecording(99, false));
+    const warning = recordingClipWarning(7);
+    check('recording: the warning says how often', warning.text.includes('7 times'), warning.text);
+    check('recording: and that the rest can still be saved',
+      /rest of the recording can still be clean/.test(warning.remedy));
+  }
+
+  // ── One frame must not define a session ─────────────────────────────────
+  //
+  // A session stored +13.8 dBFS from a single frame while the recording
+  // peaked at -5.46 and clipped nowhere, and that number sent somebody to
+  // change system settings that were never wrong.
+  {
+    let peaks = EMPTY_PEAKS;
+    for (const db of [-20, -18, -15, -16, -17]) peaks = observePeak(peaks, db);
+    check('peaks: the highest is kept', peaks.highest === -15);
+    check('peaks: and so is the runner-up', peaks.secondHighest === -16);
+    check('peaks: the reported peak is the runner-up',
+      robustPeakDb(peaks.highest, peaks.secondHighest) === -16);
+
+    // The real case: one absurd frame among ordinary ones.
+    let glitched = EMPTY_PEAKS;
+    for (const db of [-20, -18, -15, -16]) glitched = observePeak(glitched, db);
+    glitched = observePeak(glitched, 13.8);
+    check('peaks: one glitch frame does not become the session peak',
+      robustPeakDb(glitched.highest, glitched.secondHighest) === -15,
+      String(robustPeakDb(glitched.highest, glitched.secondHighest)));
+    check('peaks: though the glitch is still held, not silently dropped',
+      glitched.highest === 13.8);
+
+    // A real level that recurs survives, which is the whole point of taking
+    // the second rather than discarding loud readings.
+    let loud = EMPTY_PEAKS;
+    for (const db of [-30, -4, -29, -4]) loud = observePeak(loud, db);
+    check('peaks: a genuine peak that happens twice is reported',
+      robustPeakDb(loud.highest, loud.secondHighest) === -4);
+
+    check('peaks: a single reading is still reported, having nothing to compare',
+      robustPeakDb(observePeak(EMPTY_PEAKS, -12).highest,
+        observePeak(EMPTY_PEAKS, -12).secondHighest) === -12);
   }
 
   console.log(`\n${failed === 0 ? GREEN : RED}${passed} passed, ${failed} failed${RESET}`);
