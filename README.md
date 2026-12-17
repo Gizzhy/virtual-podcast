@@ -769,7 +769,7 @@ planned segment must not be. A filter graph that runs without error but places
 somebody two seconds out produces a file that plays perfectly and is useless,
 and only measuring the result catches it. Needs ffmpeg on your PATH.
 
-`npm test` runs every offline suite: **385 assertions**, no network and no
+`npm test` runs every offline suite: **389 assertions**, no network and no
 ffmpeg. `npm run test:all` adds the ffmpeg one.
 
 `npm run test:render` also draws real label PNGs, because a label that measures
@@ -822,6 +822,40 @@ explicitly — input level is yours to set at the interface.
 ---
 
 ## Two people, one name
+
+Twice now this has cost a render, so it gets its own section.
+
+**Nothing is ever keyed by display name.** A display name is typed by a guest,
+is not unique, and is not under anyone's control. Downloads and intermediate
+files are named `<slug>-<segmentIndex>-<trackId>`: the slug is there so the
+downloads directory is readable, and the **track id** is what makes the name
+unique, because it is unique by construction.
+
+That was learned the hard way. Local files used to be `<slug>-<segmentIndex>`,
+so two participants both called "Gideon Akinlotan" both resolved to
+`gideon-akinlotan-0`. The second download silently overwrote the first, both
+track ids were then mapped to that one file, and **every tile in the grid
+rendered the same camera**. Five renders shipped before anyone noticed, and the
+clue that should have given it away — two tracks with near-identical silence
+patterns — got explained away as the two browsers hearing the same voice.
+
+So the render now proves it rather than assuming it:
+
+- Every downloaded object is **hashed**, and the report prints the R2 object
+  key and sha256 behind each segment. Two participants showing the same hash
+  means one of them is missing from a video that otherwise looks complete.
+- `assertDistinctSources` stops the render on two conditions, because they
+  fail differently: two track ids pointing at one **path** is a bug in the
+  script, while two different paths holding identical **bytes** means the same
+  recording reached R2 under two track ids. Neither should ever produce a grid.
+
+```
+    0:00.153  segment 0 for 3:05.531 · 106 MB
+              from sessions/<id>/gideon-akinlotan-emvcpr2pxy9ezupg.mkv
+              sha256 047b9b6ded10b29597e9648e799736495515d4ba1267bd9d5a2e5001360241b8
+```
+
+### Output names
 
 A participant's slug is a file name (`tracks/<slug>.mp4`) and the name
 `--nudge` addresses. Two guests called "Sam", or one person who joined from a

@@ -63,6 +63,7 @@ import {
   parseNudge,
   resolveNudges,
   sliceRenderPlan,
+  downloadLabel,
   trackIsClipped,
   trackIsQuiet,
   uniqueSlugs,
@@ -1175,6 +1176,21 @@ async function main(): Promise<void> {
 
   // ── Quiet tracks ────────────────────────────────────────────────────────
   {
+    // The bug that shipped five renders of one person's camera twice: local
+    // files were named `<slug>-<segmentIndex>`, so two people called "Gideon
+    // Akinlotan" both got `gideon-akinlotan-0`. The second download
+    // overwrote the first and both tiles rendered the same source.
+    const a = downloadLabel('Gideon Akinlotan', 0, 'emvcpr2pxy9ezupg');
+    const b = downloadLabel('Gideon Akinlotan', 0, 'znwxpxsk92buhe99');
+    check('downloads: two people with one name get different file names', a !== b,
+      `${a} vs ${b}`);
+    check('downloads: the name still ends in the track id',
+      a.endsWith('emvcpr2pxy9ezupg'), a);
+    check('downloads: and still starts with something readable',
+      a.startsWith('gideon-akinlotan-0'), a);
+    check('downloads: segments of one person stay distinct',
+      downloadLabel('Sam', 0, 't1') !== downloadLabel('Sam', 1, 't2'));
+
     // Two people with one name is not cosmetic: a slug is a file name and the
     // name --nudge addresses, so a clash overwrites a track and makes one of
     // them unaddressable.

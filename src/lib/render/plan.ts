@@ -139,6 +139,24 @@ export function uniqueSlugs(slugs: readonly string[]): string[] {
   });
 }
 
+/**
+ * The local file name for one track's download.
+ *
+ * It ends in the track id, and that is the whole point. The name used to be
+ * `<slug>-<segmentIndex>`, which two participants called "Gideon Akinlotan"
+ * both resolved to: the second download overwrote the first, both track ids
+ * were mapped to that one file, and every tile in the grid showed the same
+ * camera. The slug stays so the downloads directory is readable; the track id
+ * is what makes it unique, because it is unique by construction.
+ */
+export function downloadLabel(
+  displayName: string,
+  segmentIndex: number,
+  trackId: string,
+): string {
+  return `${slugify(displayName)}-${segmentIndex}-${trackId}`;
+}
+
 export function resolveNudges(
   values: readonly string[],
   participants: readonly { readonly slug: string; readonly displayName: string }[],

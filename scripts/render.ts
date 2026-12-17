@@ -74,7 +74,8 @@
  *   --verbose              show ffmpeg's own output
  */
 import { spawn } from 'node:child_process';
-import { createWriteStream } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, rm, writeFile, stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline/promises';
 import path from 'node:path';
@@ -95,6 +96,7 @@ import { parseDuration } from './lib/duration';
 import { ffmpegBinary, resolveFfmpeg, useFfmpeg } from './lib/ffmpeg-path';
 import { BUNDLED_FONT, renderLabelPng, useLabelFont } from './lib/label-png';
 import { LABEL_APPEARANCE, scaleAppearance } from '../src/lib/render/labels';
+import type { RecordingTrack } from '../src/types';
 import { r2Bucket, r2Client } from '../src/lib/r2';
 import { loadSession } from '../src/lib/firebase/sessions-admin';
 import { listSessionTracks } from '../src/lib/firebase/tracks-admin';
@@ -104,6 +106,7 @@ import {
   defaultSampleStart,
   resolveNudges,
   sliceRenderPlan,
+  downloadLabel,
   trackIsClipped,
   trackIsQuiet,
   uniqueSlugs,
@@ -807,6 +810,66 @@ async function renderGrid(
  * reference, because noise reduction and compression are judgement calls and a
  * judgement call should never be the only copy.
  */
+/** SHA-256 of a file, streamed so a 300 MB recording never lands in memory. */
+async function hashFile(file: string): Promise<string> {
+  const hash = createHash('sha256');
+  await pipeline(createReadStream(file), hash);
+  return hash.digest('hex');
+}
+
+/**
+ * Stop if two tracks resolved to the same source.
+ *
+ * This is the check that would have caught the display-name collision on the
+ * day it was introduced instead of two sessions later. It fires on two
+ * different conditions because they fail differently: two track ids pointing
+ * at one PATH is a bug in this script, while two different paths holding
+ * identical BYTES means the same recording reached R2 under two track ids.
+ * Neither should ever produce a grid, because in both cases somebody's camera
+ * is missing from a video that looks complete.
+ */
+function assertDistinctSources(
+  files: ReadonlyMap<string, string>,
+  hashes: ReadonlyMap<string, string>,
+  tracks: readonly RecordingTrack[],
+): void {
+  const describe = (trackId: string): string => {
+    const track = tracks.find((candidate) => candidate.id === trackId);
+    return track ? `${track.displayName} (${track.id}, ${track.r2Key})` : trackId;
+  };
+
+  const byPath = new Map<string, string[]>();
+  for (const [trackId, file] of files) {
+    byPath.set(file, [...(byPath.get(file) ?? []), trackId]);
+  }
+  for (const [file, ids] of byPath) {
+    if (ids.length > 1) {
+      throw new Error(
+        `${ids.length} tracks all point at ${path.basename(file)}:\n` +
+          ids.map((id) => `  ${describe(id)}`).join('\n') +
+          '\nThey would all render the same person. This is a bug in the render script.',
+      );
+    }
+  }
+
+  const byHash = new Map<string, string[]>();
+  for (const [trackId, digest] of hashes) {
+    if (!files.has(trackId)) continue;
+    byHash.set(digest, [...(byHash.get(digest) ?? []), trackId]);
+  }
+  for (const [digest, ids] of byHash) {
+    if (ids.length > 1) {
+      throw new Error(
+        `${ids.length} tracks downloaded byte-for-byte identical files ` +
+          `(sha256 ${digest.slice(0, 16)}):\n` +
+          ids.map((id) => `  ${describe(id)}`).join('\n') +
+          '\nTwo cameras cannot produce the same bytes, so the same recording ' +
+          'reached R2 under two track ids and one person is missing from this session.',
+      );
+    }
+  }
+}
+
 /** What the enhancer did to one track, for the report. */
 export interface EnhanceResult {
   readonly verdict: GainVerdict;
@@ -950,6 +1013,7 @@ function buildReport(
   canvases: ReadonlyMap<string, { width: number; height: number }> = new Map(),
   sample: { readonly startMs: number; readonly sessionMs: number } | null = null,
   enhancement: ReadonlyMap<string, EnhanceResult> = new Map(),
+  sources: ReadonlyMap<string, { readonly r2Key: string; readonly sha256: string }> = new Map(),
 ): string {
   const lines: string[] = [];
   lines.push(`Session ${plan.sessionId}`);
@@ -1008,6 +1072,14 @@ function buildReport(
             (piece.trimStartMs > 0 ? ` (head trimmed by ${Math.round(piece.trimStartMs)}ms)` : '') +
             (size !== undefined ? ` · ${formatBytes(size)}` : ''),
         );
+        // The object this tile actually came from, and proof of what was in
+        // it. Two participants showing the same sha256 means one of them is
+        // missing from the render, however complete it looks.
+        const source = sources.get(piece.trackId);
+        if (source) {
+          lines.push(`              from ${source.r2Key}`);
+          lines.push(`              sha256 ${source.sha256}`);
+        }
       }
       cursor += piece.durationMs;
     }
@@ -1230,12 +1302,40 @@ async function main(): Promise<void> {
     (track) => track.state === 'complete' && track.bytesUploaded > 0 && track.r2Key.length > 0,
   );
 
+  // Local file names END in the track id, never in the display name alone.
+  //
+  // They used to be `<slug>-<segmentIndex>`, and two participants called
+  // "Gideon Akinlotan" both produced `gideon-akinlotan-0`: the second
+  // download overwrote the first, both track ids were then mapped to that one
+  // file, and every tile in the grid rendered the same person's camera. The
+  // slug stays for readability when --keep-downloads is on, but the track id
+  // is what makes the name unique, because it is unique by construction.
+  const usedPaths = new Map<string, string>();
+  const hashes = new Map<string, string>();
+
   for (const track of usable) {
-    const label = `${slugify(track.displayName)}-${track.segmentIndex}`;
+    const label = downloadLabel(track.displayName, track.segmentIndex, track.id);
     const raw = path.join(downloadDir, `${label}.${track.extension}`);
+
+    const clash = usedPaths.get(raw);
+    if (clash !== undefined) {
+      throw new Error(
+        `Two tracks want the same local file: ${path.basename(raw)}\n` +
+          `  ${clash}\n  ${track.id}\n` +
+          'One would overwrite the other and both people would get the same video.',
+      );
+    }
+    usedPaths.set(raw, track.id);
+
     process.stdout.write(`${DIM}downloading ${track.r2Key}${RESET}\n`);
     const size = await downloadObject(track.r2Key, raw);
     sizes.set(track.id, size);
+
+    // Hash what came out of R2, not what ffmpeg made of it: this is evidence
+    // about the object, and it is what proves two tiles are different takes
+    // rather than one file used twice.
+    const digest = await hashFile(raw);
+    hashes.set(track.id, digest);
 
     const remuxed = path.join(downloadDir, `${label}.remux.mkv`);
     await remux(raw, remuxed, options.verbose);
@@ -1249,9 +1349,11 @@ async function main(): Promise<void> {
     measured.set(track.id, probed);
     console.log(
       `${DIM}  ${label}: ${formatBytes(size)}, ${formatMs(probed.durationMs)}, ` +
-        `${probed.width}x${probed.height}${RESET}`,
+        `${probed.width}x${probed.height}, ${digest.slice(0, 12)}${RESET}`,
     );
   }
+
+  assertDistinctSources(files, hashes, tracks);
 
   let plan = buildRenderPlan(timeline, durations, { nudges });
   let sample: { startMs: number; sessionMs: number } | null = null;
@@ -1417,8 +1519,14 @@ async function main(): Promise<void> {
   }
 
   const reportPath = path.join(options.outDir, 'report.txt');
+  const sources = new Map<string, { r2Key: string; sha256: string }>();
+  for (const track of usable) {
+    const digest = hashes.get(track.id);
+    if (digest) sources.set(track.id, { r2Key: track.r2Key, sha256: digest });
+  }
+
   const report = buildReport(
-    plan, timeline.originServer, written, sizes, canvases, sample, enhancement);
+    plan, timeline.originServer, written, sizes, canvases, sample, enhancement, sources);
   await writeFile(reportPath, `${report}\n`, 'utf8');
   console.log(`\n${report}`);
   console.log(`\n${GREEN}Done.${RESET} Report written to ${reportPath}`);
