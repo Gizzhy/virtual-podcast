@@ -615,7 +615,37 @@ stay clean.
 
 ---
 
+### Which ffmpeg
+
+A shell with conda or another environment manager active can put a different,
+usually minimal, ffmpeg first on `PATH`. The symptom is a filter mysteriously
+missing. So the binary is chosen explicitly, in this order:
+
+1. `--ffmpeg /path/to/ffmpeg`
+2. `FFMPEG_PATH=/path/to/ffmpeg`
+3. `/opt/homebrew/bin/ffmpeg` (or `/usr/local/bin/ffmpeg` on Intel), if present
+4. whatever `PATH` says
+
+`ffprobe` is taken from the **same directory** as the chosen `ffmpeg`. A 7.x
+ffprobe reporting on a file a 9.x ffmpeg wrote is a class of mismatch nobody
+wants to debug at midnight.
+
+Every run says what it picked and what that build can do:
+
+```
+ffmpeg: /opt/homebrew/bin/ffmpeg (homebrew)
+        9.0.2 · no drawtext · arnndn · loudnorm
+```
+
+That second line is worth reading before blaming the render. `no drawtext`
+means `--labels` will refuse; `no arnndn` means `--enhance` falls back to
+`afftdn`.
+
 ### Tests
+
+`npm run test:media` checks the mic thresholds — both failure modes are
+expensive, so the quiet warning, the headset patterns and the meter mapping all
+have assertions.
 
 `npm run test:render` checks the placement arithmetic: crash gaps, clock
 overlap, nudges in both directions, truncated files, unusable segments.
@@ -626,7 +656,8 @@ planned segment must not be. A filter graph that runs without error but places
 somebody two seconds out produces a file that plays perfectly and is useless,
 and only measuring the result catches it. Needs ffmpeg on your PATH.
 
-`npm run test:all` runs everything, including that one.
+`npm test` runs every offline suite: **295 assertions**, no network and no
+ffmpeg. `npm run test:all` adds the ffmpeg one.
 
 For Phase 6 the end-to-end test goes further than checking that ffmpeg did not
 error. It measures the enhanced track's loudness against the −16 LUFS target,
@@ -665,6 +696,71 @@ all **off**. Clean tracks, but anyone on speakers gets bled into everyone
 else's recording permanently. The green room makes confirming headphones a
 condition of entry, and because AGC is off the mic meter shows clipping
 explicitly — input level is yours to set at the interface.
+
+---
+
+## Mic level, caught in the green room
+
+AGC is off, which means nothing silently rescues an input set too low. The
+first real session came back at about **−50 LUFS**. Nothing in the app said so
+at the time, and by the time it showed up in a render the only repair left was
+35 dB of gain applied to the room tone along with the voice.
+
+So the green room meter is not decorative. It draws an explicit **target zone**
+between −18 and −6 dBFS, a red zone below −30, and reports the loudest sample
+it has heard in dBFS. The band on screen is computed from the same thresholds
+the verdict uses, so what you aim at and what the app judges you on cannot
+drift apart.
+
+| Peak | Verdict |
+|---|---|
+| below −50 dBFS | nothing heard yet |
+| below −30 dBFS | **"Your mic is very quiet."** |
+| −30 to −18 | a little low |
+| −18 to −6 | good |
+| above −6 | hot |
+| any sample at full scale | clipping, which outranks everything |
+
+Two decisions worth knowing:
+
+- The verdict is judged on the **all-time peak of the session**, not a rolling
+  one. A rolling peak dips in every pause, so the warning would flicker on and
+  off while somebody breathes.
+- It **refuses to judge before hearing 1.5 s of speech**. A warning that is
+  usually wrong gets ignored on the day it is right.
+
+### Bluetooth headset microphones
+
+Bluetooth cannot carry good playback and a microphone at the same time. Asking
+for the mic drops the whole device into a call profile, and both directions
+collapse to something like 16 kHz. The green room calls this out two ways: by
+device name (AirPods, Hands-Free, Headset, Bluetooth, and the usual product
+names), and by a **narrowband sample rate**, which is the giveaway when the name
+says nothing useful.
+
+The remedy deliberately does not say to take the headphones off — they are
+mandatory here. It says to keep wearing them and pick the built-in or USB mic
+as the *input*.
+
+### It follows the recording
+
+The peak is measured in `room-client`, not inside the meter, so one
+`AnalyserNode` covers the green room **and** the whole session; a peak that
+stopped being collected the moment somebody looked away from the meter would
+not be worth storing.
+
+It is stored — on the local track (IndexedDB v4), through `/api/upload/create`
+to Firestore, and into the render plan — so `report.txt` ends a quiet
+participant's entry with:
+
+```
+*** QUIET TRACK: microphone peaked at -42.0 dBFS, below -30. ***
+```
+
+Tracks recorded before this existed migrate to `null`, not to a guessed number:
+"never measured" must not read the same as "measured and silent". And someone
+with several segments is judged on their **loudest**, so fixing your input
+halfway through a session is not held against you afterwards.
 
 ---
 
@@ -1304,8 +1400,54 @@ getting you to a short file you can actually listen to.
 19. Confirm `tracks/<name>.wav` is byte-identical to the Phase 5 one — the raw
     tracks must not have changed.
 
+### G. The mic meter (no recording needed)
+
+In the green room, before joining:
+
+1. **Say nothing.** The meter reads empty, the verdict is "waiting for you to
+   speak". No warning.
+2. **Whisper, or turn your system input right down and talk normally.** After
+   about 1.5 s of speech → **"Your mic is very quiet."** in red, with the
+   remedy underneath. The bar should be sitting in the red zone, below the
+   green band.
+3. **Raise the system input until you land in the green band** and speak
+   normally → "Good level". Note the dBFS figure it shows.
+4. **Shout, or push the input right up** → "Hot", and if you hit full scale,
+   "Clipping". Clipping should appear immediately — it does not wait the 1.5 s,
+   because it is the one fault that cannot be repaired afterwards.
+5. **Go quiet again.** The verdict must **not** flip back to "quiet": it judges
+   the session's loudest peak, not the current one. If it flickers while you
+   pause between sentences, that is a bug.
+
+Then, if you have Bluetooth earbuds: select them as the **input** in the green
+room's device picker. You should get the headset warning naming the device, and
+the sample-rate note should gain a remedy pointing at it. Switch the input back
+to the built-in or USB mic while still wearing them — the warning clears.
+
+### H. The quiet flag in the report
+
+Record a short session with your input deliberately low, let it upload, then
+render it. `report.txt` should carry `*** QUIET TRACK: microphone peaked at
+… dBFS, below -30. ***` under that person.
+
+A session recorded before today has no measurement, and must say `microphone
+level: not measured` rather than accusing you of anything.
+
+### I. Which ffmpeg
+
+Run anything with `--dry-run` and read the first two lines. They should name a
+real path and its capabilities. Then:
+
+```bash
+FFMPEG_PATH=/nope/ffmpeg npm run render -- <sessionId> --dry-run
+```
+
+should refuse clearly rather than failing later mid-encode.
+
 ### What I would like to know from your run
 
+- Does the quiet warning fire when it should and stay quiet when it should?
+  −30 dBFS is a guess at the line; it is one constant to move.
 - Is `light` inaudible as processing on your voices, and is `strong` usable at
   all or does it need backing off?
 - The raw tracks measured around −50 LUFS. Is that normal for your setup, or
