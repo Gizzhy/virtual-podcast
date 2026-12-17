@@ -15,6 +15,8 @@ import {
 import { useAuth } from '@/hooks/use-auth';
 import { useDevices } from '@/hooks/use-devices';
 import { useRecording } from '@/hooks/use-recording';
+import { unlockAudio } from '@/lib/audio/beep';
+import { useClockOffset } from '@/hooks/use-clock-offset';
 import { useStudioRoom } from '@/hooks/use-studio-room';
 import { GreenRoom } from '@/components/green-room';
 import { Studio } from '@/components/studio';
@@ -47,6 +49,8 @@ export function RoomClient({ roomId }: { roomId: string }) {
 
   const isHost = Boolean(roomDoc && auth.user && roomDoc.hostUid === auth.user.uid);
 
+  const clock = useClockOffset();
+
   const recording = useRecording({
     room: studio.room,
     capture,
@@ -54,6 +58,7 @@ export function RoomClient({ roomId }: { roomId: string }) {
     participantUid: auth.user?.uid ?? '',
     displayName: sanitizeDisplayName(displayName) || 'Guest',
     isHost,
+    clockOffset: clock.offset,
   });
 
   const captureRef = useRef<CaptureStream | null>(null);
@@ -166,6 +171,13 @@ export function RoomClient({ roomId }: { roomId: string }) {
     setJoining(true);
     setJoinError(null);
     try {
+      // Create and resume the audio context while we are still inside the
+      // click. Chrome suspends a context created outside a user gesture, and a
+      // suspended context schedules nothing — so the countdown beep, which is
+      // scheduled minutes later with no gesture in sight, would simply never
+      // sound.
+      await unlockAudio();
+
       if (auth.user.isAnonymous) await signInAsGuest(cleanName);
 
       // The participant document is what the server checks before it will mint
@@ -260,6 +272,7 @@ export function RoomClient({ roomId }: { roomId: string }) {
         onToggleCamera={() => void studio.setCameraMutedInCall(!studio.cameraMutedInCall)}
         onLeave={() => void handleLeave()}
         recording={recording}
+        clock={clock}
       />
     );
   }

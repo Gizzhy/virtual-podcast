@@ -19,8 +19,8 @@ Chrome on macOS or Windows. Headphones required — see "Why headphones" below.
 | 1 | Setup, Firebase auth, rooms, LiveKit call, browser gate, green room | **done** |
 | 2 | Local recording, synced start/stop, IndexedDB chunks, download-to-disk | **done** |
 | 3 | R2 multipart upload, crash recovery, progress, "safe to leave" | **done** |
-| 4 | Clock offset, server-time stamps, countdown beep, `/sessions` | — |
-| 5 | ffmpeg render script: aligned tracks + grid video | — |
+| 4 | Clock offset, server-time stamps, countdown beep, segments, `/sessions` | **done** |
+| 5 | ffmpeg render script: aligned tracks + grid video | next |
 
 ---
 
@@ -218,6 +218,99 @@ Three layers defend it: `npm run test:slicing` checks the arithmetic with no
 network, `npm run check:r2` proves the rule is still real against the live
 bucket, and `/api/upload/complete` rejects an uneven part list with a message
 naming the offending part instead of passing it to R2 for an opaque refusal.
+
+---
+
+## Segments: a person is not a track
+
+A participant whose browser crashes and rejoins records **twice** in one
+session. Both recordings are theirs, both are real, and neither is the whole
+of them. The data model calls each one a *segment*, and the unit everything
+else works in is the participant.
+
+Each track document therefore carries:
+
+| Field | What it answers |
+|---|---|
+| `participantUid` + `segmentIndex` | which person, and in what order |
+| `startedAtServer`, `firstFrameAtServer` | where the segment begins on the timeline |
+| `endedAtServer`, `durationMs` | where it ends, hence where a gap starts |
+| `sessionStartedAtServer` | the origin all of the above are measured from |
+| `clockOffsetMs`, `clockUncertaintyMs` | how much to trust them |
+
+`segmentIndex` is assigned server-side in the order recording actually began,
+and ordering uses it rather than the timestamps — a participant whose clock is
+badly wrong would otherwise have their segments shuffled by the very error
+these fields exist to measure.
+
+`endedAtServer` is when **recording** stopped, never when the upload finished.
+Those can be a day apart for a crashed track resumed later, and the difference
+would be reproduced faithfully by the render step as a very long freeze.
+
+`lib/sessions/segments.ts` turns a session and its tracks into one timeline per
+participant, with each segment's offset, the gap before it, and any impossible
+overlap (which can only be clock error, so its size is reported rather than
+hidden). The sessions page and the Phase 5 render script both call it, so they
+cannot disagree about where anything goes.
+
+**In Phase 5 this becomes one tile per person, not one per segment** — segments
+placed at their own times, black and silence filling the gaps.
+
+---
+
+## Timing, and what the beep is actually for
+
+Alignment rests on `lib/sync/clock.ts`. Eleven sequential round trips to
+`/api/time`; for each, the offset is `serverTime + rtt/2 − t1`. The fastest
+half are kept and their median taken, because a slow probe can only ever be
+biased in one direction, so trimming the slow tail is not cherry-picking. The
+bound on the result is half the fastest round trip, and that number is
+displayed rather than hidden — Germany to a Vercel edge is 20–40 ms of round
+trip, so roughly ±15 ms, against 33 ms for one frame at 30 fps.
+
+The offset is re-measured every five minutes, when the network returns, when
+the tab becomes visible, and whenever the wall clock jumps against
+`performance.now()` — a laptop waking from sleep corrects its clock in one step,
+and nothing else would notice.
+
+**The beep cannot be an audio sync marker, and this is worth being plain
+about.** The original plan had it as a backup reference every microphone would
+hear. Headphones being a hard requirement makes that impossible: nobody's
+microphone hears anyone's beep, including their own. What the beep still earns
+its place for is telling everyone at the same instant that recording has
+started, and giving each segment a precisely known moment — it is scheduled on
+the audio clock, not from a timer, so it lands on time even while a
+MediaRecorder is spinning up on the same thread.
+
+So the clock offset is the alignment mechanism, with its stated error bar. For
+anything finer, cross-talk is the natural reference: people respond to each
+other, and speech overlap lines tracks up by ear far better than ±15 ms.
+
+---
+
+## Phase 5 scope, as agreed so far
+
+Recorded here so none of it is lost between phases.
+
+- **One tile per person, not per segment.** Segments go at their own times on
+  the timeline, with black and silence filling the gaps. See "Segments" above.
+- **Constant 30 fps output.** Cameras deliver 15–24 fps in dim light, so each
+  source is converted with an `fps=30` filter and CFR output, never `-r` on the
+  input, which drops and duplicates frames instead of retiming them.
+- **Mono downmix** with `-ac 1`. Windows webcams ignore a mono request, so
+  channel count is normalised in the render rather than at capture — forcing
+  `channelCount: {exact: 1}` would make `getUserMedia` reject outright and lock
+  someone out of a session entirely.
+- **`--purge`** to delete a session's objects from R2 after a successful render.
+- **`--nudge "<name>=<offset>"`** — a manual per-participant offset applied on
+  top of the measured one, e.g. `--nudge "windows=+40ms"`. The clock offset is
+  accurate to roughly ±15 ms, which is under half a frame, but it is an
+  estimate with an error bar and some takes will still read as slightly off by
+  eye. This exists so a person can be nudged by ear without touching any
+  alignment logic: it shifts one participant's whole track, segments and gaps
+  together, so their internal structure cannot be broken by using it. Names
+  match the slug in the object key, and accept `ms` or plain milliseconds,
+  positive to move later.
 
 ---
 
@@ -634,3 +727,72 @@ This is the one worth being thorough about.
 - Bitrates: at 720p you should see ~5 Mbps, so roughly 40 MB per minute per
   person. Does that match the byte totals?
 - Any R2 Class A operation surprises in the Cloudflare dashboard?
+
+---
+
+## Testing Phase 4
+
+```bash
+npm test     # 91 assertions: slicing, chunk store, clock + segments
+```
+
+### A. The clock offset
+
+1. Enter a room. "Your local recording" shows **Clock vs server** as something
+   like `+42 ms ±12`. The console logs `[clock] offset measured` with the
+   sample count and the fastest round trip.
+2. Over 60 ms of uncertainty raises an amber panel with a **Measure again**
+   link. To see it deliberately, throttle the network in DevTools to Slow 3G
+   and press it.
+3. Deliberately break a clock: on the Windows machine turn off automatic time
+   and set it 30 seconds fast. The offset should come back around `-30000 ms`,
+   and recording should still align — that is the whole point of measuring it.
+
+### B. Countdown and beep
+
+4. Host presses **Start recording everyone**. Every machine shows a full-screen
+   3-2-1 and beeps at zero. The numbers should change at the same moment on
+   both screens, because they count down to a server-time instant rather than
+   from each machine's own start.
+5. Check the console on each machine for `[recorder] started` — the
+   `offsetIntoSessionMs` values are how far apart the recorders actually began.
+   Under ~100 ms is the expected range.
+6. The beep is for the people in the room, not for alignment: with headphones
+   on nobody's microphone records it. Confirm you cannot hear it in the
+   finished track — if you can, somebody is on speakers and their recording has
+   everyone else bleeding into it.
+
+### C. Segments after a crash
+
+7. Record for a minute. Force-quit Chrome. Reopen the room and rejoin.
+8. The crashed track now resumes uploading **on its own** — no button. The
+   console logs `[recording] resuming 1 upload(s) (page load)`. This is the
+   bug fixed since the last round: the scan used to run before Firebase had
+   restored the session, fail with "Not signed in", and never look again.
+9. Recording restarts as a second segment while the first is still uploading.
+   Both should progress at once; the new recorder must never block the old
+   track's resume.
+10. On `/sessions`, that person appears **once**, with a `2 segments` badge, one
+    bar carrying both segments, and the gap between them named in seconds.
+
+### D. The sessions page
+
+11. Sign in as the host and open `/sessions`. Each session shows its length,
+    participant count, total bytes in R2, and a per-person timeline.
+12. **Download** on a segment gets a presigned URL and saves it as
+    `name-01-sessionid.mkv`. The bucket itself stays private — confirm the R2
+    object URL is not publicly readable.
+13. Run `npm run verify -- <downloaded file>`. It must PASS.
+14. A guest signing in should see no sessions: they belong to the host who
+    recorded them.
+
+### What I would like to know from your run
+
+- What offset and uncertainty did each machine report, and did they hold steady
+  across the session?
+- `offsetIntoSessionMs` for each participant: how far apart did the recorders
+  actually start?
+- Did the crashed track resume with nobody pressing anything this time?
+- Does the segment timeline on `/sessions` match what actually happened —
+  particularly the length of the gap?
+- Any overlap warnings, and if so how large?

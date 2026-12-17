@@ -1,5 +1,6 @@
 import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb, ForbiddenError, NotFoundError } from './admin';
+import { CAPTURE } from '@/lib/capture-config';
 import { generateSessionId } from '@/lib/ids';
 import type { Session, SessionState } from '@/types';
 
@@ -98,13 +99,24 @@ export async function startSession(roomId: string, hostUid: string): Promise<Ses
 
   const sessionId = generateSessionId();
   const now = Date.now();
+  // The zero point is set a few seconds AHEAD, and that is the countdown.
+  //
+  // Set on the server rather than by the host's browser, because the server's
+  // clock is the reference every participant has already measured themselves
+  // against. A host with a 400 ms clock error would otherwise shift the whole
+  // session's origin by 400 ms, and nothing downstream could tell.
+  //
+  // It also gives everyone a shared target instead of each starting whenever
+  // their own packet arrived, which is what keeps the segments close together
+  // before any alignment work is done at all.
+  const startedAtServer = now + CAPTURE.sync.countdownSeconds * 1_000;
   const session: Omit<Session, 'id'> = {
     roomId,
     hostUid,
     participantUids: await participantUids(roomId),
     state: 'recording',
     createdAtServer: now,
-    startedAtServer: now,
+    startedAtServer,
     stoppedAtServer: null,
   };
 

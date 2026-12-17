@@ -23,6 +23,11 @@ export interface CreateTrackInput {
   readonly frameRate: number;
   readonly audioSampleRate: number | null;
   readonly audioChannelCount: number | null;
+  /** Segment timing, converted client-side from the measured clock offset. */
+  readonly startedAtServer: number | null;
+  readonly firstFrameAtServer: number | null;
+  readonly clockOffsetMs: number | null;
+  readonly clockUncertaintyMs: number | null;
 }
 
 export interface TrackAuthorization {
@@ -42,6 +47,7 @@ function asTrack(id: string, data: Record<string, unknown>): RecordingTrack {
     hostUid: str('hostUid'),
     participantUid: str('participantUid'),
     displayName: str('displayName'),
+    segmentIndex: num('segmentIndex'),
     mimeType: str('mimeType'),
     codecs: str('codecs'),
     extension: str('extension'),
@@ -49,16 +55,43 @@ function asTrack(id: string, data: Record<string, unknown>): RecordingTrack {
     height: num('height'),
     frameRate: num('frameRate'),
     audioSampleRate: nullableNum('audioSampleRate'),
+    audioChannelCount: nullableNum('audioChannelCount'),
     r2Key: str('r2Key'),
     uploadId: typeof data.uploadId === 'string' ? data.uploadId : null,
     partsUploaded: num('partsUploaded'),
     bytesUploaded: num('bytesUploaded'),
+    sessionStartedAtServer: nullableNum('sessionStartedAtServer'),
     startedAtServer: nullableNum('startedAtServer'),
     firstFrameAtServer: nullableNum('firstFrameAtServer'),
     endedAtServer: nullableNum('endedAtServer'),
+    durationMs: nullableNum('durationMs'),
+    clockOffsetMs: nullableNum('clockOffsetMs'),
+    clockUncertaintyMs: nullableNum('clockUncertaintyMs'),
+    measuredFrameRate: nullableNum('measuredFrameRate'),
+    minFrameRate: nullableNum('minFrameRate'),
+    resolutionDrifts: num('resolutionDrifts'),
     state: (typeof data.state === 'string' ? data.state : 'recording') as TrackState,
     error: typeof data.error === 'string' ? data.error : null,
   };
+}
+
+/**
+ * The next segment index for this participant in this session.
+ *
+ * Counted from the documents that exist rather than held in a counter, so it
+ * stays correct however a segment came to be — a crash, a reconnect, or a
+ * deliberate restart. Ordering by this index rather than by timestamp means a
+ * participant whose clock is badly wrong still gets their segments in the
+ * order they were actually recorded.
+ */
+async function nextSegmentIndex(sessionId: string, uid: string): Promise<number> {
+  const existing = await adminDb()
+    .collection(SESSIONS)
+    .doc(sessionId)
+    .collection(TRACKS)
+    .where('participantUid', '==', uid)
+    .get();
+  return existing.size;
 }
 
 /**
@@ -123,6 +156,11 @@ export async function createOrGetTrack(
   );
 
   const r2Key = makeKey(displayName);
+  // The segment index is fixed on first creation and kept across a restart: a
+  // restarted upload is the same segment of the same recording, re-sent.
+  const segmentIndex = existing.exists
+    ? asTrack(existing.id, existing.data() ?? {}).segmentIndex
+    : await nextSegmentIndex(input.sessionId, input.uid);
   const uploadId = await beginUpload(r2Key);
 
   const track: Omit<RecordingTrack, 'id'> = {
@@ -131,6 +169,7 @@ export async function createOrGetTrack(
     hostUid: room.hostUid,
     participantUid: input.uid,
     displayName,
+    segmentIndex,
     mimeType: input.mimeType,
     codecs: input.codecs,
     extension: input.extension,
@@ -138,21 +177,37 @@ export async function createOrGetTrack(
     height: input.height,
     frameRate: input.frameRate,
     audioSampleRate: input.audioSampleRate,
+    audioChannelCount: input.audioChannelCount,
     r2Key,
     uploadId,
     partsUploaded: 0,
     bytesUploaded: 0,
-    startedAtServer: session.startedAtServer,
-    firstFrameAtServer: null,
+    sessionStartedAtServer: session.startedAtServer,
+    startedAtServer: input.startedAtServer,
+    firstFrameAtServer: input.firstFrameAtServer,
     endedAtServer: null,
+    durationMs: null,
+    clockOffsetMs: input.clockOffsetMs,
+    clockUncertaintyMs: input.clockUncertaintyMs,
+    measuredFrameRate: null,
+    minFrameRate: null,
+    resolutionDrifts: 0,
     state: 'recording',
     error: null,
   };
 
-  await reference.set(
-    { ...track, audioChannelCount: input.audioChannelCount },
-    { merge: true },
-  );
+  await reference.set(track, { merge: true });
+  console.info('[tracks] segment opened', {
+    sessionId: input.sessionId,
+    trackId: input.trackId,
+    participantUid: input.uid,
+    segmentIndex,
+    startedAtServer: input.startedAtServer,
+    offsetIntoSessionMs:
+      input.startedAtServer !== null && session.startedAtServer !== null
+        ? input.startedAtServer - session.startedAtServer
+        : null,
+  });
   return { id: input.trackId, ...track };
 }
 
@@ -176,6 +231,28 @@ export async function requireOwnedTrack(
   return track;
 }
 
+/**
+ * Load a track that the caller is allowed to READ.
+ *
+ * Wider than requireOwnedTrack deliberately: the host assembles the finished
+ * video, so they must be able to fetch everyone's segments, while a
+ * participant may only ever reach their own. Writing is still owner-only —
+ * nothing here grants the host the ability to alter someone else's upload.
+ */
+export async function requireReadableTrack(
+  sessionId: string,
+  trackId: string,
+  uid: string,
+): Promise<RecordingTrack> {
+  const snapshot = await trackRef(sessionId, trackId).get();
+  if (!snapshot.exists) throw new NotFoundError('That track does not exist');
+  const track = asTrack(snapshot.id, snapshot.data() ?? {});
+  if (track.participantUid !== uid && track.hostUid !== uid) {
+    throw new ForbiddenError('That track belongs to another session');
+  }
+  return track;
+}
+
 export async function updateTrackProgress(
   sessionId: string,
   trackId: string,
@@ -188,20 +265,39 @@ export async function updateTrackProgress(
   });
 }
 
+/**
+ * Finish a segment: the object is in R2 and these are its final facts.
+ *
+ * `endedAtServer` is when RECORDING stopped, not when the upload finished.
+ * Those can be minutes apart — a backlog draining after a Wi-Fi drop, or a
+ * crashed track resumed the next day — and using the upload time would put the
+ * segment's end far beyond where the picture actually stops, which the render
+ * step would faithfully reproduce as a long freeze.
+ */
 export async function markTrackComplete(
   sessionId: string,
   trackId: string,
   final: {
     bytesUploaded: number;
     partsUploaded: number;
-    endedAtServer: number;
+    startedAtServer: number | null;
+    firstFrameAtServer: number | null;
+    endedAtServer: number | null;
     measuredFrameRate: number | null;
     minFrameRate: number | null;
     resolutionDrifts: number;
   },
 ): Promise<void> {
+  const startedAtServer = final.firstFrameAtServer ?? final.startedAtServer;
+  const durationMs =
+    startedAtServer !== null && final.endedAtServer !== null
+      ? Math.max(0, final.endedAtServer - startedAtServer)
+      : null;
+
   await trackRef(sessionId, trackId).update({
     ...final,
+    durationMs,
+    uploadedAtServer: Date.now(),
     state: 'complete' satisfies TrackState,
     error: null,
   });

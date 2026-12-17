@@ -49,12 +49,43 @@ export interface Session {
   readonly participantUids: readonly string[];
   readonly state: SessionState;
   readonly createdAtServer: number;
+  /**
+   * The session's zero point in server time, and the timeline origin every
+   * segment is placed against.
+   *
+   * Set a few seconds in the FUTURE when the session starts, which is what the
+   * countdown counts down to. Everyone aims their recorder at this instant, so
+   * it is a shared target rather than a report of when any one machine
+   * happened to begin.
+   */
   readonly startedAtServer: number | null;
   readonly stoppedAtServer: number | null;
 }
 
 export type TrackState = 'recording' | 'uploading' | 'complete' | 'failed';
 
+/**
+ * One continuous recording from one participant: a SEGMENT, not a person.
+ *
+ * A participant whose browser crashes, or who reconnects, records again as a
+ * new segment in the same session. Two segments from the same person are not
+ * two people and must never become two tiles in the grid — they are one
+ * person's track with a hole in the middle, and the render step reassembles
+ * them that way.
+ *
+ * What that requires from this document, and why each field is here:
+ *
+ *   participantUid + segmentIndex   group and order a person's segments
+ *   startedAtServer                 where the segment sits on the timeline
+ *   endedAtServer                   where it stops, hence where a gap begins
+ *   sessionStartedAtServer          the origin those are measured from
+ *   clockOffsetMs / clockUncertaintyMs
+ *                                   how much to trust the two above
+ *
+ * All times are server-time milliseconds, converted from the participant's
+ * local clock using their measured offset. They are estimates with a stated
+ * error bar, not exact instants — see lib/sync/clock.ts.
+ */
 export interface RecordingTrack {
   readonly id: string;
   readonly sessionId: string;
@@ -63,6 +94,13 @@ export interface RecordingTrack {
   readonly hostUid: string;
   readonly participantUid: string;
   readonly displayName: string;
+  /**
+   * 0-based position among this participant's segments in this session,
+   * assigned server-side. Ordering by this rather than by timestamp means a
+   * participant with a badly wrong clock still gets their segments in the
+   * right order.
+   */
+  readonly segmentIndex: number;
   readonly mimeType: string;
   readonly codecs: string;
   readonly extension: string;
@@ -70,17 +108,44 @@ export interface RecordingTrack {
   readonly height: number;
   readonly frameRate: number;
   readonly audioSampleRate: number | null;
+  readonly audioChannelCount: number | null;
   readonly r2Key: string;
   readonly uploadId: string | null;
   readonly partsUploaded: number;
   readonly bytesUploaded: number;
-  /** Server-time ms when MediaRecorder.start() returned. */
+  /** The session's zero point, copied here so one read places the segment. */
+  readonly sessionStartedAtServer: number | null;
+  /** Server-time ms when this segment's MediaRecorder actually started. */
   readonly startedAtServer: number | null;
-  /** Server-time ms of the first captured video frame, when available. */
+  /**
+   * Server-time ms of the first captured video frame.
+   *
+   * Preferred over startedAtServer for placement when present: start() returns
+   * before the encoder has seen a frame, and on a cold camera the gap between
+   * them can be a couple of hundred milliseconds.
+   */
   readonly firstFrameAtServer: number | null;
+  /** Server-time ms when this segment stopped recording. */
   readonly endedAtServer: number | null;
+  /** Recorded duration in ms, from the segment's own timestamps. */
+  readonly durationMs: number | null;
+  /** The clock offset used to convert this segment's times. */
+  readonly clockOffsetMs: number | null;
+  /** Half the fastest round trip when that offset was measured. */
+  readonly clockUncertaintyMs: number | null;
+  /** Average frame rate actually delivered, for the render step. */
+  readonly measuredFrameRate: number | null;
+  readonly minFrameRate: number | null;
+  readonly resolutionDrifts: number;
   readonly state: TrackState;
   readonly error: string | null;
+}
+
+/** One participant's segments in one session, in order. */
+export interface ParticipantSegments {
+  readonly participantUid: string;
+  readonly displayName: string;
+  readonly segments: readonly RecordingTrack[];
 }
 
 export interface TokenRequest {

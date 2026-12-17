@@ -237,7 +237,11 @@ export class TrackUploader {
         height: record.height,
         frameRate: record.frameRate,
         audioSampleRate: record.audioSampleRate,
-        audioChannelCount: null,
+        audioChannelCount: record.audioChannelCount,
+        startedAtServer: record.segmentStartedAtServer,
+        firstFrameAtServer: record.segmentFirstFrameAtServer,
+        clockOffsetMs: record.clockOffsetMs,
+        clockUncertaintyMs: record.clockUncertaintyMs,
         // Abandon whatever is open server-side and give us a clean uploadId.
         restart: mustRestart,
       }),
@@ -447,6 +451,11 @@ export class TrackUploader {
           bytes: part.bytes,
         })),
         bytesUploaded: uploaded,
+        // Recording times, carried from the local record rather than taken at
+        // the server: a resumed crash completes hours later.
+        startedAtServer: record.segmentStartedAtServer,
+        firstFrameAtServer: record.segmentFirstFrameAtServer,
+        endedAtServer: record.segmentEndedAtServer,
         measuredFrameRate: record.measuredFrameRate,
         minFrameRate: record.minFrameRate,
         resolutionDrifts: record.drifts.length,

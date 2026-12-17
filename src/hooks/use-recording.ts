@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import type { Room } from 'livekit-client';
 import { authedFetch } from '@/lib/auth';
+import { CAPTURE } from '@/lib/capture-config';
 import { firestore } from '@/lib/firebase/client';
 import { paths } from '@/lib/firebase/schema';
 import { generateTrackId, slugify } from '@/lib/ids';
@@ -13,6 +14,8 @@ import {
   type ParticipantRecordingState,
   type UploadState,
 } from '@/lib/livekit/signals';
+import { playBeep, playTick, unlockAudio } from '@/lib/audio/beep';
+import { toLocalTime, type ClockOffset } from '@/lib/sync/clock';
 import type { CaptureStream, FrameRateStats, SettingsDrift } from '@/lib/media/capture';
 import { TrackRecorder } from '@/lib/recording/recorder';
 import { UploadManager } from '@/lib/recording/upload-manager';
@@ -57,6 +60,8 @@ export interface RecordingController {
   readonly bytes: number;
   readonly drifts: readonly SettingsDrift[];
   readonly frameRate: FrameRateStats | null;
+  /** Seconds left before T0, or null when no countdown is running. */
+  readonly countdown: number | null;
   readonly error: string | null;
   readonly busy: boolean;
   /** Upload progress for this participant's current and recovered tracks. */
@@ -95,6 +100,8 @@ interface Params {
   readonly participantUid: string;
   readonly displayName: string;
   readonly isHost: boolean;
+  /** Measured offset against /api/time; null until the first measurement lands. */
+  readonly clockOffset: ClockOffset | null;
 }
 
 /**
@@ -114,7 +121,7 @@ interface Params {
  * and serialized, so arriving by both routes at once is harmless.
  */
 export function useRecording(params: Params): RecordingController {
-  const { room, capture, roomId, participantUid, displayName, isHost } = params;
+  const { room, capture, roomId, participantUid, displayName, isHost, clockOffset } = params;
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [startedAtServer, setStartedAtServer] = useState<number | null>(null);
@@ -123,6 +130,7 @@ export function useRecording(params: Params): RecordingController {
   const [progress, setProgress] = useState({ chunks: 0, bytes: 0 });
   const [drifts, setDrifts] = useState<readonly SettingsDrift[]>([]);
   const [frameRate, setFrameRate] = useState<FrameRateStats | null>(null);
+  const [countdown, setCountdown] = useState<number | null>(null);
   const [uploads, setUploads] = useState<readonly UploadProgress[]>([]);
   const [resumedTrackCount, setResumedTrackCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -144,10 +152,12 @@ export function useRecording(params: Params): RecordingController {
   const localStateRef = useRef<ParticipantRecordingState>('idle');
   const sessionIdRef = useRef<string | null>(null);
   const captureRef = useRef<CaptureStream | null>(null);
+  const clockOffsetRef = useRef<ClockOffset | null>(null);
 
   localStateRef.current = localState;
   sessionIdRef.current = sessionId;
   captureRef.current = capture;
+  clockOffsetRef.current = clockOffset;
 
   const refreshTracks = useCallback(async () => {
     const [tracks, unclaimed, estimate] = await Promise.all([
@@ -223,6 +233,72 @@ export function useRecording(params: Params): RecordingController {
     return () => window.removeEventListener('online', onOnline);
   }, [participantUid, resumePending]);
 
+  /**
+   * Hold until the session's zero point, counting down.
+   *
+   * The beep is scheduled on the audio clock rather than fired from the timer
+   * that ends the wait: a `setTimeout` fires when the main thread next gets
+   * round to it, and the main thread is at its busiest in the moment a
+   * MediaRecorder spins up. Scheduling it ahead means it sounds on time
+   * however loaded the page is.
+   *
+   * Worth being clear about what the beep is for. Headphones are mandatory, so
+   * no microphone hears it — it is not a marker in the audio. It tells
+   * everyone simultaneously that recording has begun, and it gives the segment
+   * a precisely known instant to be checked against later.
+   */
+  const waitForZero = useCallback(async (zeroAtServer: number | null) => {
+    if (zeroAtServer === null) return;
+    const offset = clockOffsetRef.current;
+    const zeroAtLocal = toLocalTime(zeroAtServer, offset);
+    const waitMs = zeroAtLocal - Date.now();
+
+    if (waitMs <= 0) {
+      // Already past T0: a late joiner or a rejoin. No countdown, no beep —
+      // a beep after the fact would say the opposite of the truth.
+      if (waitMs < -1_000) {
+        console.info(`[recording] joining ${Math.round(-waitMs)}ms after T0; starting now`);
+      }
+      return;
+    }
+
+    // A wait longer than the countdown itself means the local clock is wrong
+    // and the offset did not correct it — most likely it could not be measured
+    // at all. Waiting it out would hold the recorder for however many minutes
+    // this machine's clock happens to be behind, which is the one failure here
+    // that loses footage rather than merely misplacing it. Start now and let
+    // the segment be placed by its own timestamps.
+    const maxWaitMs = CAPTURE.sync.countdownSeconds * 1_000 + 2_000;
+    if (waitMs > maxWaitMs) {
+      console.warn(
+        `[recording] T0 appears to be ${Math.round(waitMs)}ms away, which is too far ` +
+          `(clock offset ${offset ? `${offset.offsetMs}ms` : 'unmeasured'}). Starting now.`,
+      );
+      return;
+    }
+
+    await unlockAudio();
+    playBeep(zeroAtLocal);
+    for (let second = Math.ceil(waitMs / 1_000) - 1; second >= 1; second -= 1) {
+      playTick(zeroAtLocal - second * 1_000);
+    }
+
+    await new Promise<void>((resolve) => {
+      const tick = () => {
+        const remaining = zeroAtLocal - Date.now();
+        if (remaining <= 0) {
+          setCountdown(null);
+          clearInterval(timer);
+          resolve();
+          return;
+        }
+        setCountdown(Math.ceil(remaining / 1_000));
+      };
+      tick();
+      const timer = setInterval(tick, 100);
+    });
+  }, []);
+
   const ensureRecording = useCallback(
     async (nextSessionId: string, nextStartedAtServer: number | null) => {
       if (recorderRef.current || busyRef.current) return;
@@ -246,6 +322,15 @@ export function useRecording(params: Params): RecordingController {
       // in flight must not adopt the recording that is about to start.
       uploadsRef.current?.setActive(trackId);
 
+      // The session's zero point is a few seconds in the FUTURE when a session
+      // starts, which is what the countdown counts down to. Everyone aims at
+      // the same instant instead of each starting when their own packet
+      // happened to arrive.
+      //
+      // Arriving after T0 — a late joiner, or a rejoin after a crash — skips
+      // the wait entirely and starts now. Their segment simply begins further
+      // along the timeline, which is exactly what a segment is for.
+      await waitForZero(nextStartedAtServer);
 
       try {
         // Bookkeeping, not a gate: the security rules already let any room
@@ -264,7 +349,8 @@ export function useRecording(params: Params): RecordingController {
             roomId,
             participantUid,
             displayName,
-            startedAtServer: nextStartedAtServer,
+            sessionStartedAtServer: nextStartedAtServer,
+            clockOffset: clockOffsetRef.current,
           },
           {
             onState: setLocalState,
@@ -294,11 +380,12 @@ export function useRecording(params: Params): RecordingController {
         setError(cause instanceof Error ? cause.message : 'Could not start recording');
         setLocalState('error');
       } finally {
+        setCountdown(null);
         busyRef.current = false;
         setBusy(false);
       }
     },
-    [displayName, participantUid, roomId],
+    [displayName, participantUid, roomId, waitForZero],
   );
 
   const ensureStopped = useCallback(async () => {
@@ -660,6 +747,7 @@ export function useRecording(params: Params): RecordingController {
     bytes: progress.bytes,
     drifts,
     frameRate,
+    countdown,
     error,
     busy,
     uploads,

@@ -5,6 +5,7 @@ import { ConnectionState, type Room } from 'livekit-client';
 import type { SettingsDrift } from '@/lib/media/capture';
 import type { CaptureStream } from '@/lib/media/capture';
 import type { RecordingController } from '@/hooks/use-recording';
+import type { ClockSync } from '@/hooks/use-clock-offset';
 import { VideoGrid } from './video-grid';
 import { RecIndicator } from './rec-indicator';
 import { HostRecordingControls, LocalRecordingPanel } from './recording-controls';
@@ -22,6 +23,30 @@ export interface StudioProps {
   readonly onToggleCamera: () => void;
   readonly onLeave: () => void;
   readonly recording: RecordingController;
+  readonly clock: ClockSync;
+}
+
+/**
+ * Full-screen 3-2-1 before recording starts.
+ *
+ * Driven by the session's zero point in server time, so every participant's
+ * numbers change at the same instant rather than each counting from the moment
+ * their own packet arrived.
+ */
+function Countdown({ seconds }: { seconds: number }) {
+  return (
+    <div
+      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-ink-900/90 backdrop-blur-sm"
+      role="status"
+      aria-live="assertive"
+      aria-label={`Recording starts in ${seconds}`}
+    >
+      <span className="font-mono text-[10rem] leading-none font-bold text-white tabular-nums">
+        {seconds}
+      </span>
+      <p className="mt-4 text-sm tracking-wide text-ink-300 uppercase">Recording starts</p>
+    </div>
+  );
 }
 
 function ConnectionBadge() {
@@ -80,6 +105,7 @@ export function Studio(props: StudioProps) {
     onToggleCamera,
     onLeave,
     recording,
+    clock,
   } = props;
 
   const isRecording = recording.localState === 'recording' || recording.localState === 'starting';
@@ -87,6 +113,7 @@ export function Studio(props: StudioProps) {
   return (
     <RoomContext.Provider value={room}>
       <RoomAudioRenderer />
+      {recording.countdown !== null ? <Countdown seconds={recording.countdown} /> : null}
       <RecIndicator
         recording={isRecording}
         startedAtEpoch={recording.localStartedAtEpoch}
@@ -165,7 +192,7 @@ export function Studio(props: StudioProps) {
 
           <div className="space-y-4">
             {isHost ? <HostControlsWithCount controller={recording} /> : null}
-            <LocalRecordingPanel controller={recording} />
+            <LocalRecordingPanel controller={recording} clock={clock} />
             <ParticipantList />
             <Panel className="space-y-1">
               <h2 className="mb-2 text-sm font-semibold text-white">Your recording source</h2>

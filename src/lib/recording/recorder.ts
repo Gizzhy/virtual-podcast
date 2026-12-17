@@ -8,6 +8,7 @@ import {
   type SettingsDrift,
 } from '@/lib/media/capture';
 import { appendChunk, putTrack, updateTrack, type LocalTrackRecord } from './chunk-store';
+import { toServerTime, type ClockOffset } from '@/lib/sync/clock';
 import type { ParticipantRecordingState } from '@/lib/livekit/signals';
 
 export interface RecorderIdentity {
@@ -16,8 +17,16 @@ export interface RecorderIdentity {
   readonly roomId: string;
   readonly participantUid: string;
   readonly displayName: string;
-  /** Server time the session started, from the host's start call. */
-  readonly startedAtServer: number | null;
+  /** The session's zero point in server time: the instant the countdown hit 0. */
+  readonly sessionStartedAtServer: number | null;
+  /**
+   * This machine's clock offset, measured against /api/time.
+   *
+   * Every server-time stamp on the segment is derived from it, so it is stored
+   * alongside them: a reader of the track later needs to know not just when we
+   * think the segment started but how confident that estimate was.
+   */
+  readonly clockOffset: ClockOffset | null;
 }
 
 export interface RecorderEvents {
@@ -133,8 +142,15 @@ export class TrackRecorder {
       height: this.capture.report.height,
       frameRate: this.capture.report.frameRate,
       audioSampleRate: this.capture.report.audioSampleRate,
+      audioChannelCount: this.capture.report.audioChannelCount,
       startedAtEpoch: Date.now(),
-      startedAtServer: this.identity.startedAtServer,
+      sessionStartedAtServer: this.identity.sessionStartedAtServer,
+      segmentStartedAtServer: null,
+      segmentFirstFrameAtServer: null,
+      segmentEndedAtServer: null,
+      clockOffsetMs: this.identity.clockOffset?.offsetMs ?? null,
+      clockUncertaintyMs: this.identity.clockOffset?.uncertaintyMs ?? null,
+      segmentIndex: null,
       firstFrameAtEpoch: null,
       endedAtEpoch: null,
       chunkCount: 0,
@@ -190,10 +206,19 @@ export class TrackRecorder {
 
     recorder.start(CAPTURE.recorder.timesliceMs);
     const startedAtEpoch = Date.now();
-    await updateTrack(this.identity.trackId, { startedAtEpoch });
+    const segmentStartedAtServer = toServerTime(startedAtEpoch, this.identity.clockOffset);
+    await updateTrack(this.identity.trackId, { startedAtEpoch, segmentStartedAtServer });
 
     console.info('[recorder] started', {
       trackId: this.identity.trackId,
+      segmentStartedAtServer,
+      sessionStartedAtServer: this.identity.sessionStartedAtServer,
+      /** How late this segment is relative to the session's zero point. */
+      offsetIntoSessionMs:
+        this.identity.sessionStartedAtServer === null
+          ? null
+          : segmentStartedAtServer - this.identity.sessionStartedAtServer,
+      clockOffsetMs: this.identity.clockOffset?.offsetMs ?? null,
       mimeType: this.mime.mimeType,
       codecs: this.mime.codecs,
       resolution: `${this.capture.report.width}x${this.capture.report.height}`,
@@ -229,7 +254,10 @@ export class TrackRecorder {
     this.frameCallbackHandle = probe.requestVideoFrameCallback((now) => {
       // `now` is a DOMHighResTimeStamp on the performance timeline.
       const firstFrameAtEpoch = Math.round(performance.timeOrigin + now);
-      void updateTrack(this.identity.trackId, { firstFrameAtEpoch });
+      void updateTrack(this.identity.trackId, {
+        firstFrameAtEpoch,
+        segmentFirstFrameAtServer: toServerTime(firstFrameAtEpoch, this.identity.clockOffset),
+      });
       console.info('[recorder] first frame at', new Date(firstFrameAtEpoch).toISOString());
       this.teardownFrameProbe();
     });
@@ -309,6 +337,7 @@ export class TrackRecorder {
     const measured = this.watcher?.frameRateStats ?? this.frameRate;
     const updated = await updateTrack(this.identity.trackId, {
       endedAtEpoch,
+      segmentEndedAtServer: toServerTime(endedAtEpoch, this.identity.clockOffset),
       chunkCount: this.nextIndex,
       bytes: this.bytes,
       drifts: this.drifts,

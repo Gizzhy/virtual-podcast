@@ -92,12 +92,20 @@ export async function POST(request: Request) {
     const track = await requireOwnedTrack(sessionId, trackId, uid);
     if (!track.uploadId) throw new BadRequestError('That track has no open multipart upload');
 
+    const optional = (key: string): number | null =>
+      typeof body[key] === 'number' && Number.isFinite(body[key]) ? (body[key] as number) : null;
+
     const bytesUploaded = typeof body.bytesUploaded === 'number' ? body.bytesUploaded : 0;
-    const measuredFrameRate =
-      typeof body.measuredFrameRate === 'number' ? body.measuredFrameRate : null;
-    const minFrameRate = typeof body.minFrameRate === 'number' ? body.minFrameRate : null;
+    const measuredFrameRate = optional('measuredFrameRate');
+    const minFrameRate = optional('minFrameRate');
     const resolutionDrifts =
       typeof body.resolutionDrifts === 'number' ? body.resolutionDrifts : 0;
+    // When RECORDING started and stopped, not when the upload did. A resumed
+    // crash completes long afterwards, and the difference is exactly the
+    // length of freeze the render step would otherwise insert.
+    const startedAtServer = optional('startedAtServer') ?? track.startedAtServer;
+    const firstFrameAtServer = optional('firstFrameAtServer') ?? track.firstFrameAtServer;
+    const endedAtServer = optional('endedAtServer');
 
     const completedParts: CompletedPart[] = parts.map((part) => ({
       PartNumber: part.partNumber,
@@ -117,7 +125,9 @@ export async function POST(request: Request) {
       await markTrackComplete(sessionId, trackId, {
         bytesUploaded,
         partsUploaded: parts.length,
-        endedAtServer: Date.now(),
+        startedAtServer,
+        firstFrameAtServer,
+        endedAtServer,
         measuredFrameRate,
         minFrameRate,
         resolutionDrifts,

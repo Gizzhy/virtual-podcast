@@ -18,9 +18,11 @@ import {
 const DB_NAME = 'studio-recordings';
 /**
  * v2 added byte offsets to chunks, which is what lets a part be cut at an
- * arbitrary byte rather than a chunk boundary. See the upgrade function.
+ * arbitrary byte rather than a chunk boundary.
+ * v3 split "when the session started" from "when this segment started", which
+ * a crash made into two different things. See the upgrade functions.
  */
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 /**
  * A recording as this browser knows it.
@@ -42,10 +44,29 @@ export interface LocalTrackRecord {
   readonly height: number;
   readonly frameRate: number;
   readonly audioSampleRate: number | null;
+  readonly audioChannelCount: number | null;
   /** Local wall clock when MediaRecorder.start() returned. */
   readonly startedAtEpoch: number;
-  /** Server time the session started, as broadcast by the host. */
-  readonly startedAtServer: number | null;
+  /**
+   * The session's zero point in server time — the instant the countdown
+   * counted down to, shared by everyone.
+   *
+   * Distinct from segmentStartedAtServer, and the distinction is the whole
+   * point of a segment: after a crash, a participant rejoins and records again
+   * against the same session origin but a much later segment start.
+   */
+  readonly sessionStartedAtServer: number | null;
+  /** When THIS segment's recorder started, in server time. */
+  readonly segmentStartedAtServer: number | null;
+  /** First captured video frame, in server time. Preferred for placement. */
+  readonly segmentFirstFrameAtServer: number | null;
+  /** When this segment stopped, in server time. */
+  readonly segmentEndedAtServer: number | null;
+  /** The clock offset used for the three times above, and its error bound. */
+  readonly clockOffsetMs: number | null;
+  readonly clockUncertaintyMs: number | null;
+  /** 0-based position among this participant's segments, assigned by the server. */
+  readonly segmentIndex: number | null;
   /**
    * Local wall clock of the first captured video frame, via
    * requestVideoFrameCallback. More precise than startedAtEpoch, because
@@ -162,6 +183,45 @@ interface StudioDB extends DBSchema {
  * are marked `needsUploadChoice` rather than restarted, because there is no
  * way to tell from here whether their session still exists server-side.
  */
+/**
+ * v2 -> v3: separate the session's start from the segment's start.
+ *
+ * Until now a track carried one `startedAtServer`, copied from the session.
+ * That conflated two things a crash pulls apart: the moment the session began,
+ * which every participant shares, and the moment this particular recorder
+ * began, which after a rejoin is minutes later. Phase 5 needs both — the first
+ * to place the segment, the second to know where it goes.
+ *
+ * Existing records keep their session origin and get null segment times. They
+ * are pre-crash-handling single segments, so the render step can treat a null
+ * segment start as "starts at the session origin", which is what they did.
+ */
+async function migrateToSegments(
+  transaction: IDBPTransaction<StudioDB, ArrayLike<StoreNames<StudioDB>>, 'versionchange'>,
+): Promise<void> {
+  const trackStore = transaction.objectStore('tracks');
+  const tracks = await trackStore.getAll();
+
+  for (const track of tracks) {
+    const legacy = track as LocalTrackRecord & { startedAtServer?: number | null };
+    const sessionStartedAtServer = legacy.sessionStartedAtServer ?? legacy.startedAtServer ?? null;
+
+    const migrated: LocalTrackRecord & { startedAtServer?: number | null } = {
+      ...legacy,
+      sessionStartedAtServer,
+      segmentStartedAtServer: legacy.segmentStartedAtServer ?? null,
+      segmentFirstFrameAtServer: legacy.segmentFirstFrameAtServer ?? null,
+      segmentEndedAtServer: legacy.segmentEndedAtServer ?? null,
+      clockOffsetMs: legacy.clockOffsetMs ?? null,
+      clockUncertaintyMs: legacy.clockUncertaintyMs ?? null,
+      segmentIndex: legacy.segmentIndex ?? null,
+      audioChannelCount: legacy.audioChannelCount ?? null,
+    };
+    delete migrated.startedAtServer;
+    await trackStore.put(migrated);
+  }
+}
+
 async function migrateToByteOffsets(
   transaction: IDBPTransaction<StudioDB, ArrayLike<StoreNames<StudioDB>>, 'versionchange'>,
 ): Promise<void> {
@@ -244,6 +304,10 @@ function db(): Promise<IDBPDatabase<StudioDB>> {
 
       if (oldVersion < 2) {
         await migrateToByteOffsets(transaction);
+      }
+
+      if (oldVersion < 3) {
+        await migrateToSegments(transaction);
       }
     },
     blocked() {

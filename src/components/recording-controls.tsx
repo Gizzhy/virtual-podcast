@@ -3,6 +3,7 @@
 import type { ParticipantRecordingState, UploadState } from '@/lib/livekit/signals';
 import { QUALITY_FLOOR } from '@/lib/capture-config';
 import type { RecordingController } from '@/hooks/use-recording';
+import type { ClockSync } from '@/hooks/use-clock-offset';
 import { formatBytes, formatClock, formatDuration } from './format';
 import { Button, Notice, Panel, StatRow } from './ui';
 
@@ -224,7 +225,13 @@ export function HostRecordingControls({
 }
 
 /** Everyone's own view: local recorder state, storage, and saved tracks. */
-export function LocalRecordingPanel({ controller }: { controller: RecordingController }) {
+export function LocalRecordingPanel({
+  controller,
+  clock,
+}: {
+  controller: RecordingController;
+  clock: ClockSync;
+}) {
   return (
     <Panel className="space-y-4">
       <h2 className="text-sm font-semibold text-white">Your local recording</h2>
@@ -338,6 +345,21 @@ export function LocalRecordingPanel({ controller }: { controller: RecordingContr
           }
         />
         <StatRow
+          label="Clock vs server"
+          value={
+            clock.offset ? (
+              <span className={clock.offset.uncertaintyMs > 60 ? 'text-amber-300' : undefined}>
+                {clock.offset.offsetMs >= 0 ? '+' : ''}
+                {clock.offset.offsetMs} ms ±{clock.offset.uncertaintyMs}
+              </span>
+            ) : clock.measuring ? (
+              'measuring…'
+            ) : (
+              'unknown'
+            )
+          }
+        />
+        <StatRow
           label="Storage"
           value={
             controller.storage
@@ -367,6 +389,23 @@ export function LocalRecordingPanel({ controller }: { controller: RecordingContr
             {percent(controller.uploadedBytes, controller.bytes)}% uploaded
           </p>
         </div>
+      ) : null}
+
+      {clock.offset && clock.offset.uncertaintyMs > 60 ? (
+        <Notice tone="warn" title="Your clock offset is uncertain">
+          <p>
+            The fastest round trip to the server was {clock.offset.minRoundTripMs} ms, so this
+            machine&rsquo;s position on the session timeline is only known to within about{' '}
+            {clock.offset.uncertaintyMs} ms — more than a frame at 30 fps.
+          </p>
+          <p className="text-xs opacity-80">
+            The recording is unaffected; only its automatic alignment is. A wired connection, or
+            closing whatever else is using the network, usually fixes it.{' '}
+            <button className="text-accent underline" onClick={() => void clock.remeasure()}>
+              Measure again
+            </button>
+          </p>
+        </Notice>
       ) : null}
 
       {controller.frameRate?.low ? (

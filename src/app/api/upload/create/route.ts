@@ -60,6 +60,14 @@ export async function POST(request: Request) {
         frameRate: requireNumber(body, 'frameRate'),
         audioSampleRate: optionalNumber(body, 'audioSampleRate'),
         audioChannelCount: optionalNumber(body, 'audioChannelCount'),
+        // Segment timing, measured on the participant's machine against
+        // /api/time. The server cannot derive these itself: the upload opens
+        // seconds after recording began, and after a resumed crash it may open
+        // a day later.
+        startedAtServer: optionalNumber(body, 'startedAtServer'),
+        firstFrameAtServer: optionalNumber(body, 'firstFrameAtServer'),
+        clockOffsetMs: optionalNumber(body, 'clockOffsetMs'),
+        clockUncertaintyMs: optionalNumber(body, 'clockUncertaintyMs'),
       },
       (displayName) =>
         trackObjectKey({
