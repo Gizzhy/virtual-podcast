@@ -20,7 +20,7 @@ Chrome on macOS or Windows. Headphones required — see "Why headphones" below.
 | 2 | Local recording, synced start/stop, IndexedDB chunks, download-to-disk | **done** |
 | 3 | R2 multipart upload, crash recovery, progress, "safe to leave" | **done** |
 | 4 | Clock offset, server-time stamps, countdown beep, segments, `/sessions` | **done** |
-| 5 | ffmpeg render script: aligned tracks + grid video | next |
+| 5 | ffmpeg render script: aligned tracks + grid video | **done** |
 
 ---
 
@@ -288,29 +288,141 @@ other, and speech overlap lines tracks up by ear far better than ±15 ms.
 
 ---
 
-## Phase 5 scope, as agreed so far
+## The render script
 
-Recorded here so none of it is lost between phases.
+```
+npm run render -- <sessionId> [options]
+```
 
-- **One tile per person, not per segment.** Segments go at their own times on
-  the timeline, with black and silence filling the gaps. See "Segments" above.
-- **Constant 30 fps output.** Cameras deliver 15–24 fps in dim light, so each
-  source is converted with an `fps=30` filter and CFR output, never `-r` on the
-  input, which drops and duplicates frames instead of retiming them.
-- **Mono downmix** with `-ac 1`. Windows webcams ignore a mono request, so
-  channel count is normalised in the render rather than at capture — forcing
-  `channelCount: {exact: 1}` would make `getUserMedia` reject outright and lock
-  someone out of a session entirely.
-- **`--purge`** to delete a session's objects from R2 after a successful render.
-- **`--nudge "<name>=<offset>"`** — a manual per-participant offset applied on
-  top of the measured one, e.g. `--nudge "windows=+40ms"`. The clock offset is
-  accurate to roughly ±15 ms, which is under half a frame, but it is an
-  estimate with an error bar and some takes will still read as slightly off by
-  eye. This exists so a person can be nudged by ear without touching any
-  alignment logic: it shifts one participant's whole track, segments and gaps
-  together, so their internal structure cannot be broken by using it. Names
-  match the slug in the object key, and accept `ms` or plain milliseconds,
-  positive to move later.
+Downloads every segment of a session from R2, aligns them, and writes:
+
+```
+renders/<sessionId>/
+  tracks/<name>.mp4    one continuous H.264 + AAC track per PERSON
+  tracks/<name>.wav    the same person's audio, mono PCM
+  final.mp4            everyone in a grid, 1080p
+  report.txt           durations, offsets, nudges and anything broken
+```
+
+| Option | What it does |
+|---|---|
+| `--out <dir>` | Where to write. Default `renders/<sessionId>`. |
+| `--nudge "<name>=<ms>"` | Shift one person. Repeatable. See below. |
+| `--fps <n>` | Output frame rate. Default 30. |
+| `--height <n>` | Output height. Default 1080; width follows at 16:9. |
+| `--preset <name>` | x264 preset. Default `medium`. See "How long it takes". |
+| `--crf <n>` | x264 quality, 0–51. Default 18. The grid uses two steps lighter. |
+| `--tracks-only` | Skip the grid. |
+| `--purge` | Delete this session's objects from R2 afterwards. Asks first. |
+| `--yes` | Do not ask before purging. |
+| `--keep-downloads` | Keep the downloaded originals. |
+| `--dry-run` | Print the plan and stop. Downloads nothing. |
+| `--verbose` | Show ffmpeg's own output. |
+
+### One track per person
+
+The important word is *person*. A session can hold several segments from the
+same participant — they crashed, they rejoined — and each is a separate object
+in R2. They are **not** separate tiles. Each person gets one continuous track
+with their segments at the times they were really recorded and black and
+silence filling the time they were away.
+
+Every output track is the same length and starts at the session's zero point,
+so the whole set drops onto one editor timeline with nothing to align by hand.
+
+### What decides where a segment sits
+
+In order of preference: the segment's first captured frame, else its recorder
+start, both converted to server time with that machine's measured clock offset.
+Lengths come from the **file**, measured after download, not from the recorded
+timestamps — a segment cut short by a crash never stamped its own end, and the
+file is the only honest source for how much of it exists.
+
+Two things can go wrong and both are handled by trimming rather than moving:
+
+- **Overlap.** Two segments from one person that appear to overlap cannot
+  really overlap, so the overlap is clock error. The later segment's head is
+  trimmed. Moving it would push everything after it out of alignment.
+- **A segment swallowed whole** by the previous one is dropped and named in
+  the report.
+
+### `--nudge`, for fixing one person by ear
+
+```
+npm run render -- <sessionId> --nudge "w1=+40ms"
+```
+
+The clock offset is good to roughly ±15 ms, which is under half a frame at 30
+fps — but it is an estimate with an error bar, and some takes still read as
+slightly off by eye. This shifts one participant's **whole track, segments and
+gaps together**, on top of the measured offset, so using it cannot break their
+internal structure: a two-segment track with an 80-second hole stays a
+two-segment track with an 80-second hole, moved.
+
+Positive moves them later. `ms`, plain milliseconds and `s` are all accepted.
+Names are the slugs printed in the report and used in the object keys; a name
+that matches nobody is an error rather than a silent no-op, because a typo that
+nudged nobody would send you back to re-watch an unchanged render.
+
+A negative nudge on somebody who starts at the session origin trims their head
+instead of starting them before zero, and the time reappears as black at the
+tail so the track stays exactly the plan length.
+
+### Other choices worth knowing
+
+- **Remux first.** Every file is stream-copied through ffmpeg with regenerated
+  timestamps before anything trims or concatenates it. Files assembled from
+  MediaRecorder chunks — especially ones cut short by a crash — can carry a
+  damaged index and timestamps that do not start at zero, and trimming such a
+  file misaligns it silently.
+- **Constant 30 fps** via an `fps=30` filter, never `-r` on the input. Cameras
+  deliver 15–24 fps in dim light, and `-r` on an input reinterprets timestamps
+  instead of retiming frames, which speeds the person up or slows them down.
+- **Mono downmix** with `-ac 1`. Windows webcams ignore a mono capture request,
+  so channel count is normalised here rather than at capture — forcing
+  `channelCount: {exact: 1}` makes `getUserMedia` reject outright and locks
+  that person out of the session entirely.
+- **Letterbox, never stretch.** A camera that delivered 4:3, or dropped
+  resolution mid-session, is padded into the frame.
+- **`amix ... normalize=0`** on the grid. The default divides every input by
+  the number of inputs, which makes a six-person mix quiet enough to sound
+  broken.
+- **Grid shapes:** 2 side by side, 3 across, 4 square, 5 and 6 in a 3×2 — five
+  people leave one cell black, because `xstack` wants a rectangle.
+
+### How long it takes
+
+Measured on an Apple-silicon Mac, encoding real 1080p30 webcam footage at
+crf 18:
+
+| `--preset` | Encode speed | Size per 30 s |
+|---|---|---|
+| `medium` (default) | ~0.8× real time | 32 MB |
+| `fast` | ~0.6× real time | 33 MB |
+| `veryfast` | ~0.27× real time | 29 MB |
+
+That is per track, and the grid is another pass. A real two-person session of
+8:41 took about 25 minutes end to end including the downloads. Scale that up:
+four people talking for an hour is most of an afternoon at `medium`, and a bit
+over an hour at `veryfast`.
+
+The default is `medium` because these are editing masters and the encode
+happens once. If you are iterating — checking alignment, trying a `--nudge` —
+use `--preset veryfast` and switch back for the keeper. At crf 18 from an
+8 Mbps webcam source the difference is not something you will see in an edit.
+
+### Tests
+
+`npm run test:render` checks the placement arithmetic: crash gaps, clock
+overlap, nudges in both directions, truncated files, unusable segments.
+
+`npm run test:render:ffmpeg` renders synthetic sources with real ffmpeg and
+then **measures the output** — every planned gap must be silent and every
+planned segment must not be. A filter graph that runs without error but places
+somebody two seconds out produces a file that plays perfectly and is useless,
+and only measuring the result catches it. Needs ffmpeg on your PATH.
+
+`npm run test:all` runs everything, including that one.
 
 ---
 
@@ -834,3 +946,73 @@ sit behind a few minutes of uploading.
 - Does the segment timeline on `/sessions` match what actually happened —
   particularly the length of the gap?
 - Any overlap warnings, and if so how large?
+
+---
+
+## Testing Phase 5
+
+Needs ffmpeg: `brew install ffmpeg`.
+
+### A. The offline tests first
+
+1. `npm test` — 149 assertions across slicing, the chunk store, sync and the
+   render plan. All must pass.
+2. `npm run test:render:ffmpeg` — renders synthetic sources and measures the
+   result. Every planned gap must come back silent and every planned segment
+   must come back loud. This is the test that would catch a filter graph which
+   runs cleanly and places somebody two seconds out.
+
+### B. A dry run on a real session
+
+3. Get a session id from `/sessions` or the URL, then:
+   `npm run render -- <sessionId> --dry-run`
+4. Read the plan it prints. Check each person's pieces against what you
+   remember happening: who joined late, who crashed, how long the hole was.
+5. A segment whose recording was interrupted has no recorded end time, so a
+   dry run cannot measure it and says so at the bottom. That is expected — a
+   real run measures the file.
+
+### C. The real render
+
+6. `npm run render -- <sessionId>`
+7. Open `tracks/<name>.mp4` for each person. Each must be one continuous
+   track, the same length as everybody else's, black where that person was
+   away rather than cutting their later material earlier.
+8. Drop all the per-person tracks onto one timeline in your editor with every
+   clip at 00:00. They must line up with no manual nudging: that is the whole
+   point of the clock offset.
+9. Open `final.mp4`. Grid shape should match the headcount, audio should carry
+   everyone, and nobody should be stretched.
+10. Read `report.txt`. Durations, the gap sizes, each person's clock
+    uncertainty, and anything dropped.
+
+### D. Lip sync, which is what actually matters
+
+11. Watch a passage where two people talk over each other. If one reads as
+    early or late, note the direction and roughly how much.
+12. Re-render just that person with a nudge:
+    `npm run render -- <sessionId> --nudge "<name>=+40ms"` — positive moves
+    them later. Use the name in brackets in the report. Add
+    `--preset veryfast` while you are iterating; it is about three times
+    quicker.
+13. Confirm the nudge moved their whole track: a fragmented person's gap must
+    be the same length as before, just shifted.
+
+### E. Purging
+
+14. Only once you are happy with the render and have the files somewhere safe:
+    `npm run render -- <sessionId> --purge`. It lists exactly what it will
+    delete and asks before doing it. Check the list is this session only.
+
+### What I would like to know from your run
+
+- Did the per-person tracks line up in your editor with no manual nudging, and
+  if not, by how much and in which direction?
+- Does the crashed person's track read as one person going away and coming
+  back, rather than two takes?
+- Did any segment get dropped, and does the reason in `report.txt` match what
+  you remember?
+- How long did the render take, and was the grid worth having, or would you
+  rather it only produced the separate tracks?
+- Is `--nudge` granular enough, or do you want it on segments as well as whole
+  people?

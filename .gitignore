@@ -14,3 +14,4 @@ yarn-debug.log*
 next-env.d.ts
 render-output/
 service-account.json
+renders/

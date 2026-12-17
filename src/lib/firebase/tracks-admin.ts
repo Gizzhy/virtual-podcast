@@ -212,6 +212,23 @@ export async function createOrGetTrack(
 }
 
 /**
+ * Every segment of a session, for the render script.
+ *
+ * Server-side and unauthenticated by design: this runs from a terminal with
+ * service-account credentials, not on behalf of a browser, so there is no uid
+ * to authorize against. The routes that serve browsers all go through
+ * requireOwnedTrack or requireReadableTrack instead.
+ */
+export async function listSessionTracks(sessionId: string): Promise<RecordingTrack[]> {
+  const snapshot = await adminDb()
+    .collection(SESSIONS)
+    .doc(sessionId)
+    .collection(TRACKS)
+    .get();
+  return snapshot.docs.map((document) => asTrack(document.id, document.data() ?? {}));
+}
+
+/**
  * Load a track and prove the caller owns it.
  *
  * Every upload route goes through here, which is what stops a participant from

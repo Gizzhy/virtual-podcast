@@ -25,7 +25,6 @@
  *
  * Usage:  npm run check:r2
  */
-import { readFileSync } from 'node:fs';
 import {
   AbortMultipartUploadCommand,
   CompleteMultipartUploadCommand,
@@ -35,37 +34,13 @@ import {
   UploadPartCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { loadEnvLocal } from './lib/env';
 
 const GREEN = '\u001b[32m';
 const RED = '\u001b[31m';
 const YELLOW = '\u001b[33m';
 const DIM = '\u001b[2m';
 const RESET = '\u001b[0m';
-
-/** Minimal .env.local reader: this script runs outside Next, which would load it. */
-function loadEnvLocal(): void {
-  let contents: string;
-  try {
-    contents = readFileSync(new URL('../.env.local', import.meta.url), 'utf8');
-  } catch {
-    return;
-  }
-  for (const line of contents.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed.length === 0 || trimmed.startsWith('#')) continue;
-    const separator = trimmed.indexOf('=');
-    if (separator <= 0) continue;
-    const key = trimmed.slice(0, separator).trim();
-    let value = trimmed.slice(separator + 1).trim();
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
-    }
-    if (process.env[key] === undefined) process.env[key] = value;
-  }
-}
 
 loadEnvLocal();
 
