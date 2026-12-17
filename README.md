@@ -769,7 +769,7 @@ planned segment must not be. A filter graph that runs without error but places
 somebody two seconds out produces a file that plays perfectly and is useless,
 and only measuring the result catches it. Needs ffmpeg on your PATH.
 
-`npm test` runs every offline suite: **389 assertions**, no network and no
+`npm test` runs every offline suite: **392 assertions**, no network and no
 ffmpeg. `npm run test:all` adds the ffmpeg one.
 
 `npm run test:render` also draws real label PNGs, because a label that measures
@@ -886,7 +886,7 @@ drift apart.
 | −30 to −18 | a little low |
 | −18 to −6 | good |
 | above −6 | hot |
-| any sample at full scale | clipping, which outranks everything |
+| at or above -0.1 dBFS | clipping, which outranks everything |
 
 Two decisions worth knowing:
 
@@ -895,6 +895,16 @@ Two decisions worth knowing:
   off while somebody breathes.
 - It **refuses to judge before hearing 1.5 s of speech**. A warning that is
   usually wrong gets ignored on the day it is right.
+- Clipping is decided by **either** a frame containing a full-scale sample
+  **or** the session peak reaching -0.1 dBFS. The flag depends on an animation
+  frame landing on the offending sample; the peak is a running maximum that
+  cannot be missed once seen. A real session stored +13.8 dBFS and would have
+  read merely "Hot" if only the flag had been consulted.
+
+**The meter cannot warn about a microphone it has never heard.** Nothing
+currently requires anyone to speak before they join — the gate is the
+headphone checkbox — so a quiet or clipped input can walk straight past a
+working warning. That is a gap in the flow rather than in the measurement.
 
 ### Bluetooth headset microphones
 

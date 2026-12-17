@@ -24,6 +24,14 @@ export const MIC_LEVELS = {
   /** The band speech peaks should reach. */
   targetPeakMinDb: -18,
   targetPeakMaxDb: -6,
+  /**
+   * At or above this, samples were lost on the way in.
+   *
+   * Just under 0 rather than 0 itself: a sample that reaches full scale has
+   * already been truncated, and floating-point peak arithmetic should not get
+   * a vote on whether that counts.
+   */
+  clippingPeakDb: -0.1,
   /** How much speech to hear before judging the level at all. */
   minSpeechMs: 1_500,
 } as const;
@@ -64,7 +72,12 @@ export function assessMicLevel(observation: MicObservation): MicAssessment {
   const { sessionPeakDb, speechMs, clipping } = observation;
   const { signalFloorDb, quietPeakDb, targetPeakMinDb, targetPeakMaxDb, minSpeechMs } = MIC_LEVELS;
 
-  if (clipping) {
+  // Either signal is enough. The flag is set by a single frame that happened
+  // to contain a full-scale sample, which depends on an animation frame
+  // landing on it; the session peak is a running maximum and cannot be
+  // missed once it has been seen. A real session stored +13.8 dBFS and would
+  // have read merely "Hot" if the flag had not also latched.
+  if (clipping || sessionPeakDb >= MIC_LEVELS.clippingPeakDb) {
     return {
       verdict: 'clipping',
       tone: 'bad',

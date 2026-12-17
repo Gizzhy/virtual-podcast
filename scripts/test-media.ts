@@ -101,6 +101,20 @@ function main(): void {
     const hot = assessMicLevel({ sessionPeakDb: -2, speechMs: LOTS_OF_SPEECH, clipping: false });
     check('above the band is hot', hot.verdict === 'hot', hot.text);
 
+    // A real session stored +13.8 dBFS. Either signal must be enough on its
+    // own: the flag is set by one frame that happened to contain a full-scale
+    // sample, which depends on an animation frame landing on it, while the
+    // session peak is a running maximum that cannot be missed once seen.
+    check('a clipped session peak is clipping even if the frame flag never latched',
+      assessMicLevel({ sessionPeakDb: 13.8, speechMs: LOTS_OF_SPEECH, clipping: false })
+        .verdict === 'clipping');
+    check('full scale is clipping, not merely hot',
+      assessMicLevel({ sessionPeakDb: 0, speechMs: LOTS_OF_SPEECH, clipping: false })
+        .verdict === 'clipping');
+    check('just under full scale is still only hot',
+      assessMicLevel({ sessionPeakDb: -1, speechMs: LOTS_OF_SPEECH, clipping: false })
+        .verdict === 'hot');
+
     // Clipping outranks everything, including not having heard much yet:
     // it is the one fault that cannot be repaired afterwards.
     const clipped = assessMicLevel({ sessionPeakDb: -1, speechMs: 10, clipping: true });
