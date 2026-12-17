@@ -12,17 +12,35 @@
  */
 import { buildSessionTimeline } from '../src/lib/sessions/segments';
 import {
+  cellBoxes,
+  escapeDrawtext,
+  gridArgs,
   hardwareQuality,
+  hexToFfmpegColour,
+  isHexColour,
   nativeCanvas,
+  roundedMaskArgs,
   videoEncoderArgs,
   HARDWARE_ENCODER,
   type RenderGeometry,
 } from '../src/lib/render/commands';
 import {
+  enhanceChain,
+  enhanceStages,
+  escapeFilterValue,
+  isEnhanceLevel,
+  measurementIsUsable,
+  parseLoudnormJson,
+  DEFAULT_LOUDNESS,
+} from '../src/lib/render/audio';
+import { parseDuration } from './lib/duration';
+import {
   buildRenderPlan,
+  defaultSampleStart,
   gridLayout,
   parseNudge,
   resolveNudges,
+  sliceRenderPlan,
   xstackLayout,
   type ParticipantPlan,
   type Piece,
@@ -505,6 +523,278 @@ function main(): void {
     check('quality: clamped to 1-100 at both extremes',
       hardwareQuality(0) === 100 && hardwareQuality(51) >= 1 && hardwareQuality(51) <= 100,
       `${hardwareQuality(0)} / ${hardwareQuality(51)}`);
+  }
+
+  // ── Durations on the command line ───────────────────────────────────────
+  {
+    check('duration: bare numbers are seconds', parseDuration('30', '--sample') === 30_000);
+    check('duration: 30s', parseDuration('30s', '--sample') === 30_000);
+    check('duration: 2m', parseDuration('2m', '--sample') === 120_000);
+    check('duration: 1m30s', parseDuration('1m30s', '--sample') === 90_000);
+    check('duration: 1500ms', parseDuration('1500ms', '--sample') === 1_500);
+    check('duration: fractional seconds', parseDuration('2.5s', '--sample') === 2_500);
+    throws('duration: nonsense is rejected', () => parseDuration('soon', '--sample'), /could not read/);
+    throws('duration: empty is rejected', () => parseDuration('', '--sample'), /could not read/);
+    // "m" must not swallow "ms".
+    check('duration: ms is not read as minutes', parseDuration('500ms', '--sample') === 500);
+  }
+
+  // ── --sample: slicing the plan ──────────────────────────────────────────
+  {
+    const full = plan(
+      [
+        track({ id: 't1', participantUid: 'uid-a', displayName: 'Alex' }),
+        track({
+          id: 't2',
+          participantUid: 'uid-a',
+          displayName: 'Alex',
+          segmentIndex: 1,
+          startedAtServer: ORIGIN + 320_000,
+        }),
+        track({ id: 't3', participantUid: 'uid-b', displayName: 'Sam' }),
+      ],
+      { t1: 240_000, t2: 280_000, t3: 600_000 },
+    );
+
+    // A window wholly inside Alex's first segment.
+    const early = sliceRenderPlan(full, 60_000, 30_000);
+    check('sample: the window becomes the whole plan', early.durationMs === 30_000);
+    check(
+      'sample: a segment is entered further in, not restarted',
+      shape(only(early, 'alex')) === 'seg0(30000,trim 60000)',
+      shape(only(early, 'alex')),
+    );
+    check(
+      'sample: everyone is cut to the same window, so they stay in sync',
+      early.participants.every((p) => totalMs(p) === 30_000),
+      early.participants.map(totalMs).join(', '),
+    );
+
+    // A window straddling the crash gap: segment, black, segment.
+    const acrossGap = sliceRenderPlan(full, 230_000, 100_000);
+    check(
+      'sample: a window across a crash keeps the gap in proportion',
+      shape(only(acrossGap, 'alex')) === 'seg0(10000,trim 230000) gap(80000) seg1(10000)',
+      shape(only(acrossGap, 'alex')),
+    );
+    check('sample: and is still the requested length', totalMs(only(acrossGap, 'alex')) === 100_000);
+
+    // A window wholly inside the gap: that person is silent throughout, which
+    // is correct and must not become an error.
+    const inGap = sliceRenderPlan(full, 260_000, 20_000);
+    check(
+      'sample: a window inside a crash gap is all black',
+      shape(only(inGap, 'alex')) === 'gap(20000)',
+      shape(only(inGap, 'alex')),
+    );
+    check('sample: while the other person is unaffected',
+      shape(only(inGap, 'sam')) === 'seg0(20000,trim 260000)', shape(only(inGap, 'sam')));
+
+    // Clamped at the end rather than running past it.
+    const tail = sliceRenderPlan(full, 580_000, 60_000);
+    check('sample: clamped to the end of the session', tail.durationMs === 20_000);
+
+    throws(
+      'sample: a window past the end is an error, not an empty render',
+      () => sliceRenderPlan(full, 700_000, 30_000),
+      /falls outside/,
+    );
+
+    check('sample: default start is a third in', defaultSampleStart(600_000, 30_000) === 200_000);
+    check(
+      'sample: default start never runs off the end',
+      defaultSampleStart(20_000, 30_000) === 0,
+      String(defaultSampleStart(20_000, 30_000)),
+    );
+  }
+
+  // ── Audio enhancement chains ────────────────────────────────────────────
+  {
+    check('enhance: off is a valid level', isEnhanceLevel('off'));
+    check('enhance: nonsense is not', !isEnhanceLevel('medium'));
+    check('enhance: off produces no stages', enhanceStages({ level: 'off', denoiser: { kind: 'afftdn' } }).length === 0);
+
+    const light = enhanceChain({ level: 'light', denoiser: { kind: 'afftdn' }, measuring: true });
+    check('enhance: high-pass comes first', light.startsWith('highpass=f=80'), light);
+    check('enhance: denoise before compression',
+      light.indexOf('afftdn') < light.indexOf('acompressor'), light);
+    check('enhance: loudness last',
+      light.indexOf('acompressor') < light.indexOf('loudnorm'), light);
+    check('enhance: measuring pass asks for the stats', light.includes('print_format=json'));
+    check('enhance: mono is measured as it will be heard', light.includes('dual_mono=true'));
+    // loudnorm hands back 192 kHz; without this the wav silently quadruples.
+    check('enhance: resampled back to 48 kHz after loudnorm',
+      light.indexOf('aresample=48000') > light.indexOf('loudnorm'), light);
+
+    const strong = enhanceChain({ level: 'strong', denoiser: { kind: 'afftdn' }, measuring: true });
+    check('enhance: strong reduces more noise',
+      strong.includes('nr=20') && light.includes('nr=10'));
+    check('enhance: strong compresses harder',
+      strong.includes('ratio=4') && light.includes('ratio=3'));
+
+    const rnnoise = enhanceChain({
+      level: 'light',
+      denoiser: { kind: 'rnnoise', modelPath: '/models/sh.rnnn' },
+      measuring: true,
+    });
+    check('enhance: RNNoise replaces afftdn', rnnoise.includes('arnndn') && !rnnoise.includes('afftdn'));
+
+    const applied = enhanceChain({
+      level: 'light',
+      denoiser: { kind: 'afftdn' },
+      measured: {
+        inputI: -27.4,
+        inputTp: -7.19,
+        inputLra: 9,
+        inputThresh: -38.2,
+        targetOffset: -0.47,
+      },
+    });
+    check('enhance: second pass feeds the measurements back', applied.includes('measured_I=-27.4'));
+    check('enhance: second pass can use one linear gain', applied.includes('linear=true'));
+    check('enhance: second pass does not re-print stats', !applied.includes('print_format'));
+
+    const target = enhanceChain({
+      level: 'light',
+      denoiser: { kind: 'none' },
+      target: { ...DEFAULT_LOUDNESS, i: -14 },
+      measuring: true,
+    });
+    check('enhance: the loudness target is honoured', target.includes('I=-14'));
+    check('enhance: a denoiser of none skips that stage', !target.includes('afftdn'));
+  }
+
+  // ── loudnorm's own output ───────────────────────────────────────────────
+  {
+    const stderr = `
+[Parsed_loudnorm_3 @ 0x14e704040]
+{
+	"input_i" : "-27.44",
+	"input_tp" : "-7.19",
+	"input_lra" : "9.00",
+	"input_thresh" : "-38.21",
+	"output_i" : "-16.01",
+	"output_tp" : "-1.50",
+	"output_lra" : "7.20",
+	"output_thresh" : "-26.80",
+	"normalization_type" : "dynamic",
+	"target_offset" : "-0.47"
+}`;
+    const parsed = parseLoudnormJson(stderr);
+    check('loudnorm: measurements are read', parsed?.inputI === -27.44 && parsed?.targetOffset === -0.47,
+      JSON.stringify(parsed));
+    check('loudnorm: nothing to read gives null', parseLoudnormJson('no json here') === null);
+    check('loudnorm: malformed json gives null',
+      parseLoudnormJson('{ "input_i" : "oops" }') === null);
+
+    // Several loudnorm instances in one graph: the last belongs to the stage
+    // that actually produced the output.
+    const twice = parseLoudnormJson(`${stderr}\n{ "input_i" : "-11.00", "input_tp" : "-2.00", "input_lra" : "5.00", "input_thresh" : "-21.00", "target_offset" : "0.10" }`);
+    check('loudnorm: the last measurement wins', twice?.inputI === -11, JSON.stringify(twice));
+
+    // Digital silence. A participant's gap measures like this, and so does a
+    // sample window that landed inside one.
+    check('loudnorm: silence is rejected as unusable', !measurementIsUsable({
+      inputI: -70.1, inputTp: -99, inputLra: 0, inputThresh: -70, targetOffset: 0,
+    }));
+    check('loudnorm: real speech is usable', measurementIsUsable({
+      inputI: -27.44, inputTp: -7.19, inputLra: 9, inputThresh: -38.21, targetOffset: -0.47,
+    }));
+  }
+
+  // ── Escaping ────────────────────────────────────────────────────────────
+  {
+    check('escape: a path with spaces is quoted',
+      escapeFilterValue('/a b/model.rnnn') === "'/a b/model.rnnn'");
+    check('escape: a quote in the path is escaped',
+      escapeFilterValue("/a'b/m.rnnn") === "'/a\\'b/m.rnnn'");
+    // drawtext reads % as strftime and : as its own separator.
+    check('drawtext: a colon is escaped', escapeDrawtext('Sam: live') === 'Sam\\: live');
+    check('drawtext: a percent is escaped', escapeDrawtext('100%') === '100\\%');
+    check('drawtext: an apostrophe becomes a typographic one',
+      escapeDrawtext("O'Brien") === 'O\u2019Brien');
+  }
+
+  // ── Frame background ────────────────────────────────────────────────────
+  {
+    check('background: #rrggbb is a colour', isHexColour('#1a2b3c'));
+    check('background: bare rrggbb is a colour', isHexColour('1a2b3c'));
+    check('background: a path is not a colour', !isHexColour('bg.jpg'));
+    check('background: a longer path is not a colour', !isHexColour('art/backdrop.png'));
+    check('background: three digits is not enough', !isHexColour('#abc'));
+    check('background: converted for ffmpeg', hexToFfmpegColour('#1A2B3C') === '0x1a2b3c');
+
+    const boxes = cellBoxes(2, { width: 1920, height: 1080 }, 24);
+    check('cells: two tiles sit side by side', boxes.length === 2 && boxes[0]?.x === 24 && boxes[1]?.x === 984,
+      JSON.stringify(boxes));
+    check('cells: padding is taken off both sides',
+      boxes[0]?.width === 912 && boxes[0]?.height === 1032,
+      `${boxes[0]?.width}x${boxes[0]?.height}`);
+    check('cells: dimensions stay even for H.264',
+      boxes.every((box) => box.width % 2 === 0 && box.height % 2 === 0));
+    const six = cellBoxes(6, { width: 1920, height: 1080 }, 16);
+    check('cells: six tiles fill a 3x2', six.length === 6 && six[3]?.y === 556, JSON.stringify(six[3]));
+    check('cells: no padding gives flush cells', cellBoxes(4, { width: 1920, height: 1080 }, 0)[0]?.width === 960);
+
+    const mask = roundedMaskArgs(400, 300, 24, '/tmp/m.png').join(' ');
+    check('mask: one frame only', mask.includes('-frames:v 1'), mask);
+    check('mask: greyscale, which is what alphamerge wants', mask.includes('format=gray'));
+    check('mask: the expression is quoted so its commas survive', /geq=lum='.*'/.test(mask));
+    // A radius larger than the tile would wrap around and invert the shape.
+    const clamped = roundedMaskArgs(100, 60, 500, '/tmp/m.png').join(' ');
+    check('mask: the radius is clamped to half the shorter side', clamped.includes('30-min'), clamped);
+  }
+
+  // ── Grid assembly ───────────────────────────────────────────────────────
+  {
+    const tiles = [
+      { slug: 'alex', mp4: 'a.mp4', displayName: 'Alex' },
+      { slug: 'sam', mp4: 's.mp4', displayName: 'Sam' },
+    ];
+    const geometry: RenderGeometry = { width: 1920, height: 1080, fps: 30, sampleRate: 48_000 };
+
+    const plain = gridArgs(tiles, 10_000, 'out.mp4', geometry).join(' ');
+    check('grid: no background still uses xstack', plain.includes('xstack'), '');
+    check('grid: and no alpha compositing', !plain.includes('alphamerge'));
+
+    const styled = gridArgs(tiles, 10_000, 'out.mp4', geometry, {
+      style: { background: '#101014', cellPadding: 24, cornerRadius: 24 },
+      maskPath: 'mask.png',
+    }).join(' ');
+    check('grid: a background switches to overlay compositing',
+      styled.includes('overlay=') && !styled.includes('xstack'), '');
+    check('grid: tiles get rounded corners', styled.includes('alphamerge'));
+    check('grid: the mask is split once per tile', styled.includes('split=2'));
+    check('grid: the background colour is passed to ffmpeg', styled.includes('0x101014'));
+    check('grid: output is brought back to yuv420p for H.264', styled.includes('format=yuv420p'));
+
+    throws(
+      'grid: a background without a mask is refused',
+      () => gridArgs(tiles, 10_000, 'out.mp4', geometry, {
+        style: { background: '#101014', cellPadding: 24, cornerRadius: 24 },
+      }),
+      /needs a rounded-corner mask/,
+    );
+    throws(
+      'grid: mismatched audio files are refused',
+      () => gridArgs(tiles, 10_000, 'out.mp4', geometry, { audioFiles: ['one.wav'] }),
+      /they must match/,
+    );
+
+    const labelled = gridArgs(tiles, 10_000, 'out.mp4', geometry, {
+      labels: { fontFile: '/f.ttf', fontSize: 36 },
+    }).join(' ');
+    check('grid: labels draw each name', labelled.includes("text='Alex'") && labelled.includes("text='Sam'"));
+    check('grid: labels are drawn after compositing, never onto a tile',
+      labelled.indexOf('xstack') < labelled.indexOf('drawtext'));
+
+    const enhanced = gridArgs(tiles, 10_000, 'out.mp4', geometry, {
+      audioFiles: ['a.enhanced.wav', 's.enhanced.wav'],
+      mixStages: ['loudnorm=I=-16'],
+    }).join(' ');
+    check('grid: enhanced audio replaces the tiles\' own',
+      enhanced.includes('a.enhanced.wav') && enhanced.includes('[2:a][3:a]amix'), '');
+    check('grid: the mix gets its own normalisation', enhanced.includes('amix=inputs=2:duration=longest:normalize=0,loudnorm=I=-16'));
   }
 
   console.log(

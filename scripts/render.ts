@@ -42,6 +42,20 @@
  *                          Several times faster; falls back to libx264 with a
  *                          message if the hardware encoder is not usable.
  *
+ *   --enhance <level>      off | light | strong (default light). Writes
+ *                          tracks/<name>.enhanced.wav alongside the raw wav
+ *                          and uses it in final.mp4. Raw files are untouched.
+ *   --lufs <n>             loudness target (default -16).
+ *   --rnnoise-model <p>    a .rnnn model for arnndn; without one, afftdn.
+ *   --sample <dur>         render only this much, e.g. 30s. For A/B-ing.
+ *   --sample-at <time>     where the sample starts. Default a third in.
+ *   --background <p|#hex>  image or colour behind the grid; tiles get padding
+ *                          and rounded corners.
+ *   --cell-padding <px>    gap around each tile (default 24).
+ *   --corner-radius <px>   tile corner radius (default 24).
+ *   --labels               draw each person's name on their tile.
+ *   --label-font <path>    a TrueType font for the labels.
+ *
  * Per-person tracks keep each person's own recorded resolution -- 720p stays
  * 720p. --height and --fps shape final.mp4, which has to fit everybody into
  * one frame and so is the only output that scales.
@@ -69,27 +83,49 @@ import { loadEnvLocal, requireEnv } from './lib/env';
 loadEnvLocal();
 
 import { FfmpegMissingError, probe } from './lib/ffprobe';
-import { runFfmpeg } from './lib/ffmpeg';
+import { runFfmpeg, runFfmpegCapture } from './lib/ffmpeg';
+import { parseDuration } from './lib/duration';
 import { r2Bucket, r2Client } from '../src/lib/r2';
 import { loadSession } from '../src/lib/firebase/sessions-admin';
 import { listSessionTracks } from '../src/lib/firebase/tracks-admin';
 import { buildSessionTimeline } from '../src/lib/sessions/segments';
 import {
   buildRenderPlan,
+  defaultSampleStart,
   resolveNudges,
+  sliceRenderPlan,
   type ParticipantPlan,
   type RenderPlan,
 } from '../src/lib/render/plan';
 import {
+  cellBoxes,
+  enhancePassArgs,
   gridArgs,
+  isHexColour,
+  mixMeasureArgs,
   nativeCanvas,
   participantArgs,
   remuxArgs,
+  roundedMaskArgs,
   HARDWARE_ENCODER,
+  type FrameStyle,
+  type GridOptions,
   type GridTile,
+  type LabelStyle,
   type ParticipantOutputs,
   type RenderGeometry,
 } from '../src/lib/render/commands';
+import {
+  enhanceStages,
+  isEnhanceLevel,
+  measurementIsUsable,
+  mixNormalizeStages,
+  parseLoudnormJson,
+  DEFAULT_LOUDNESS,
+  ENHANCE_LEVELS,
+  type Denoiser,
+  type EnhanceLevel,
+} from '../src/lib/render/audio';
 import { slugify } from '../src/lib/ids';
 
 const GREEN = '\u001b[32m';
@@ -108,6 +144,16 @@ interface Options {
   readonly preset: string;
   readonly crf: number;
   readonly hardware: boolean;
+  readonly enhance: EnhanceLevel;
+  readonly lufs: number;
+  readonly rnnoiseModel: string | null;
+  readonly sampleMs: number | null;
+  readonly sampleAtMs: number | null;
+  readonly background: string | null;
+  readonly cellPadding: number;
+  readonly cornerRadius: number;
+  readonly labels: boolean;
+  readonly labelFont: string | null;
   readonly tracksOnly: boolean;
   readonly purge: boolean;
   readonly assumeYes: boolean;
@@ -125,6 +171,16 @@ function parseArgs(argv: readonly string[]): Options {
   let preset = 'medium';
   let crf = 18;
   let hardware = false;
+  let enhance: EnhanceLevel = 'light';
+  let lufs = DEFAULT_LOUDNESS.i;
+  let rnnoiseModel: string | null = null;
+  let sampleMs: number | null = null;
+  let sampleAtMs: number | null = null;
+  let background: string | null = null;
+  let cellPadding = 24;
+  let cornerRadius = 24;
+  let labels = false;
+  let labelFont: string | null = null;
   let tracksOnly = false;
   let purge = false;
   let assumeYes = false;
@@ -169,6 +225,51 @@ function parseArgs(argv: readonly string[]): Options {
       case '--hw':
         hardware = true;
         break;
+      case '--enhance': {
+        const value = next(index, arg);
+        if (!isEnhanceLevel(value)) {
+          throw new Error(`--enhance must be one of: ${ENHANCE_LEVELS.join(', ')}`);
+        }
+        enhance = value;
+        index += 1;
+        break;
+      }
+      case '--lufs':
+        lufs = Number(next(index, arg));
+        index += 1;
+        break;
+      case '--rnnoise-model':
+        rnnoiseModel = next(index, arg);
+        index += 1;
+        break;
+      case '--sample':
+        sampleMs = parseDuration(next(index, arg), arg);
+        index += 1;
+        break;
+      case '--sample-at':
+        sampleAtMs = parseDuration(next(index, arg), arg);
+        index += 1;
+        break;
+      case '--background':
+        background = next(index, arg);
+        index += 1;
+        break;
+      case '--cell-padding':
+        cellPadding = Number(next(index, arg));
+        index += 1;
+        break;
+      case '--corner-radius':
+        cornerRadius = Number(next(index, arg));
+        index += 1;
+        break;
+      case '--labels':
+        labels = true;
+        break;
+      case '--label-font':
+        labelFont = next(index, arg);
+        labels = true;
+        index += 1;
+        break;
       case '--tracks-only':
         tracksOnly = true;
         break;
@@ -208,6 +309,27 @@ function parseArgs(argv: readonly string[]): Options {
   if (!presets.has(preset)) {
     throw new Error(`--preset must be one of: ${[...presets].join(', ')}`);
   }
+  if (!Number.isFinite(lufs) || lufs < -70 || lufs > -5) {
+    throw new Error('--lufs must be between -70 and -5 (podcast delivery is usually -16)');
+  }
+  if (!Number.isFinite(cellPadding) || cellPadding < 0) {
+    throw new Error('--cell-padding must be zero or more');
+  }
+  if (!Number.isFinite(cornerRadius) || cornerRadius < 0) {
+    throw new Error('--corner-radius must be zero or more');
+  }
+  if (sampleAtMs !== null && sampleMs === null) {
+    throw new Error('--sample-at needs --sample, which says how long the sample should be');
+  }
+  // Purging after a sample would delete the originals having rendered a few
+  // seconds of them. Nothing about the flags says that is wrong, so it has to
+  // be said here.
+  if (purge && sampleMs !== null) {
+    throw new Error(
+      '--purge with --sample would delete the recordings after rendering only a sample of them. ' +
+        'Render the whole session first, check it, then purge.',
+    );
+  }
 
   return {
     sessionId,
@@ -219,6 +341,16 @@ function parseArgs(argv: readonly string[]): Options {
     preset,
     crf,
     hardware,
+    enhance,
+    lufs,
+    rnnoiseModel,
+    sampleMs,
+    sampleAtMs,
+    background,
+    cellPadding,
+    cornerRadius,
+    labels,
+    labelFont,
     tracksOnly,
     purge,
     assumeYes,
@@ -226,6 +358,111 @@ function parseArgs(argv: readonly string[]): Options {
     dryRun,
     verbose,
   };
+}
+
+/**
+ * Pick the noise reducer.
+ *
+ * RNNoise is better than spectral subtraction on the things that actually
+ * bother a recording — fan noise, room tone, a distant fridge — but ffmpeg
+ * ships arnndn with no model, so it only exists here if a .rnnn file does.
+ * Looked for where the flag says, then in models/ beside the project.
+ */
+async function resolveDenoiser(
+  level: EnhanceLevel,
+  explicitModel: string | null,
+): Promise<{ denoiser: Denoiser; note: string }> {
+  if (level === 'off') return { denoiser: { kind: 'none' }, note: '' };
+
+  const candidates = explicitModel
+    ? [explicitModel]
+    : ['models/sh.rnnn', 'models/bd.rnnn', 'models/cb.rnnn', 'models/mp.rnnn'];
+
+  for (const candidate of candidates) {
+    const resolved = path.resolve(candidate);
+    try {
+      await stat(resolved);
+    } catch {
+      continue;
+    }
+    const works = await runFfmpeg([
+      '-f', 'lavfi', '-i', 'anullsrc=channel_layout=mono:sample_rate=48000',
+      '-t', '0.2', '-af', `arnndn=m='${resolved.replace(/'/g, "\\'")}'`, '-f', 'null', '-',
+    ]).then(() => true).catch(() => false);
+    if (works) {
+      return { denoiser: { kind: 'rnnoise', modelPath: resolved }, note: `RNNoise (${candidate})` };
+    }
+    console.log(`${YELLOW}${candidate} is not a usable arnndn model; ignoring it.${RESET}`);
+  }
+
+  if (explicitModel) {
+    throw new Error(
+      `--rnnoise-model "${explicitModel}" could not be read or is not a valid arnndn model.`,
+    );
+  }
+  return { denoiser: { kind: 'afftdn' }, note: 'afftdn (no RNNoise model found)' };
+}
+
+const FONT_CANDIDATES = [
+  '/System/Library/Fonts/Supplemental/Arial.ttf',
+  '/System/Library/Fonts/Supplemental/Verdana.ttf',
+  '/Library/Fonts/Arial.ttf',
+  '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+];
+
+/**
+ * Find a font and prove drawtext can use it.
+ *
+ * This fails loudly rather than quietly dropping the labels. Everything else
+ * optional here degrades safely — a missing hardware encoder just means a
+ * slower render — but a name silently missing from a video you are about to
+ * publish is a different kind of problem, and it is cheaper to find out now
+ * than after the encode.
+ */
+async function resolveLabelFont(explicit: string | null): Promise<LabelStyle> {
+  const candidates = explicit ? [explicit] : FONT_CANDIDATES;
+  for (const candidate of candidates) {
+    try {
+      await stat(candidate);
+    } catch {
+      continue;
+    }
+    const works = await runFfmpeg([
+      '-f', 'lavfi', '-i', 'color=c=black:s=320x80:r=5', '-t', '0.2',
+      '-vf', `drawtext=fontfile='${candidate.replace(/'/g, "\\'")}':text='x':fontsize=24:fontcolor=white`,
+      '-f', 'null', '-',
+    ]).then(() => true).catch(() => false);
+    if (works) return { fontFile: candidate, fontSize: 36 };
+  }
+
+  const hasDrawtext = await ffmpegFilters()
+    .then((list) => / drawtext /.test(list))
+    .catch(() => false);
+  if (!hasDrawtext) {
+    throw new Error(
+      '--labels needs ffmpeg\'s drawtext filter, and this build does not have it ' +
+        '(it was compiled without freetype).\n' +
+        'Fix it with:  brew install ffmpeg\n' +
+        'Then check with:  ffmpeg -filters | grep drawtext\n' +
+        'Everything else in the render works without it; drop --labels to carry on now.',
+    );
+  }
+  throw new Error(
+    `--labels could not find a usable font. Tried: ${candidates.join(', ')}.\n` +
+      'Point at one with --label-font /path/to/Font.ttf',
+  );
+}
+
+function ffmpegFilters(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', ['-hide_banner', '-filters']);
+    let stdout = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('close', () => resolve(stdout));
+  });
 }
 
 /**
@@ -381,13 +618,53 @@ async function renderGrid(
   geometry: RenderGeometry,
   durationMs: number,
   verbose: boolean,
+  options: GridOptions = {},
 ): Promise<string> {
   const final = path.join(outDir, 'final.mp4');
-  await runFfmpeg(gridArgs(tiles, durationMs, final, geometry), {
+  await runFfmpeg(gridArgs(tiles, durationMs, final, geometry, options), {
     label: 'rendering the grid',
     verbose,
   });
   return final;
+}
+
+/**
+ * Enhance one track: measure, then apply.
+ *
+ * Writes a new file beside the raw one and never touches the raw one. That is
+ * the contract for everything in this step — the unprocessed wav stays the
+ * reference, because noise reduction and compression are judgement calls and a
+ * judgement call should never be the only copy.
+ */
+async function enhanceTrack(
+  rawWav: string,
+  output: string,
+  level: EnhanceLevel,
+  denoiser: Denoiser,
+  lufs: number,
+  verbose: boolean,
+): Promise<{ measuredI: number | null; linear: boolean }> {
+  const target = { ...DEFAULT_LOUDNESS, i: lufs };
+
+  const measureStages = enhanceStages({ level, denoiser, target, measuring: true });
+  const stderr = await runFfmpegCapture(enhancePassArgs(rawWav, measureStages, null), {
+    label: `measuring ${path.basename(rawWav)}`,
+  });
+  const measured = parseLoudnormJson(stderr);
+  const usable = measured !== null && measurementIsUsable(measured);
+
+  const applyStages = enhanceStages({
+    level,
+    denoiser,
+    target,
+    measured: usable ? measured : null,
+  });
+  await runFfmpegCapture(enhancePassArgs(rawWav, applyStages, output), {
+    label: `enhancing ${path.basename(rawWav)}`,
+    verbose,
+  });
+
+  return { measuredI: measured?.inputI ?? null, linear: usable };
 }
 
 function buildReport(
@@ -396,11 +673,17 @@ function buildReport(
   rendered: readonly string[],
   sizes: ReadonlyMap<string, number>,
   canvases: ReadonlyMap<string, { width: number; height: number }> = new Map(),
+  sample: { readonly startMs: number; readonly sessionMs: number } | null = null,
 ): string {
   const lines: string[] = [];
   lines.push(`Session ${plan.sessionId}`);
   lines.push(`Zero point (server time): ${new Date(originServer).toISOString()}`);
-  lines.push(`Length: ${formatMs(plan.durationMs)}`);
+  lines.push(
+    sample
+      ? `Length: ${formatMs(plan.durationMs)}  (SAMPLE, taken ${formatMs(sample.startMs)} into ` +
+          `a ${formatMs(sample.sessionMs)} session -- not the full render)`
+      : `Length: ${formatMs(plan.durationMs)}`,
+  );
   lines.push(`Participants: ${plan.participants.length}`);
   lines.push('');
 
@@ -541,6 +824,23 @@ async function main(): Promise<void> {
     }
   }
 
+  // Everything optional is settled before the first byte is downloaded. A
+  // missing font or an unreadable model should cost a second, not a render.
+  const { denoiser, note: denoiseNote } = await resolveDenoiser(
+    options.enhance,
+    options.rnnoiseModel,
+  );
+  if (options.enhance !== 'off') {
+    console.log(
+      `${GREEN}--enhance ${options.enhance}${RESET} ${DIM}${denoiseNote}, ` +
+        `loudness ${options.lufs} LUFS${RESET}`,
+    );
+  }
+  const labelStyle = options.labels ? await resolveLabelFont(options.labelFont) : null;
+  if (labelStyle) {
+    console.log(`${GREEN}--labels${RESET} ${DIM}${labelStyle.fontFile}${RESET}`);
+  }
+
   const geometry: RenderGeometry = {
     width: Math.round((options.height * 16) / 9 / 2) * 2,
     height: options.height,
@@ -640,7 +940,18 @@ async function main(): Promise<void> {
     );
   }
 
-  const plan = buildRenderPlan(timeline, durations, { nudges });
+  let plan = buildRenderPlan(timeline, durations, { nudges });
+  let sample: { startMs: number; sessionMs: number } | null = null;
+
+  if (options.sampleMs !== null) {
+    const startMs = options.sampleAtMs ?? defaultSampleStart(plan.durationMs, options.sampleMs);
+    sample = { startMs, sessionMs: plan.durationMs };
+    plan = sliceRenderPlan(plan, startMs, options.sampleMs);
+    console.log(
+      `${YELLOW}--sample${RESET} ${DIM}rendering ${formatMs(plan.durationMs)} from ` +
+        `${formatMs(startMs)} into the session${RESET}`,
+    );
+  }
 
   // Somebody with no usable segment at all gets no tile: a named black
   // rectangle for the whole session helps nobody.
@@ -674,17 +985,101 @@ async function main(): Promise<void> {
       { ...geometry, width: canvas.width, height: canvas.height },
       options.verbose,
     );
-    rendered.push({ slug: participant.slug, mp4: output.mp4 });
+    rendered.push({
+      slug: participant.slug,
+      mp4: output.mp4,
+      displayName: participant.displayName,
+    });
     written.push(output.mp4, output.wav);
+  }
+
+  // Enhanced audio, written beside the raw wavs and never over them.
+  const enhancedWavs: string[] = [];
+  if (options.enhance !== 'off') {
+    for (const participant of renderable) {
+      const raw = path.join(options.outDir, 'tracks', `${participant.slug}.wav`);
+      const enhanced = path.join(options.outDir, 'tracks', `${participant.slug}.enhanced.wav`);
+      process.stdout.write(`${DIM}enhancing ${participant.slug}${RESET}\n`);
+      const result = await enhanceTrack(
+        raw,
+        enhanced,
+        options.enhance,
+        denoiser,
+        options.lufs,
+        options.verbose,
+      );
+      enhancedWavs.push(enhanced);
+      written.push(enhanced);
+      console.log(
+        `${DIM}  ${participant.slug}: measured ${result.measuredI ?? 'nothing usable'} LUFS, ` +
+          `${result.linear ? 'normalised linearly' : 'normalised dynamically'}${RESET}`,
+      );
+    }
   }
 
   if (!options.tracksOnly) {
     console.log(`${BOLD}rendering the grid${RESET} ${DIM}(${rendered.length} tile(s))${RESET}`);
-    written.push(await renderGrid(rendered, options.outDir, geometry, plan.durationMs, options.verbose));
+
+    // Background and rounded corners, when asked for.
+    let style: FrameStyle | undefined;
+    let maskPath: string | undefined;
+    if (options.background !== null) {
+      if (!isHexColour(options.background)) {
+        try {
+          await stat(options.background);
+        } catch {
+          throw new Error(
+            `--background "${options.background}" is neither a readable file nor a #rrggbb colour.`,
+          );
+        }
+      }
+      style = {
+        background: options.background,
+        cellPadding: Math.round(options.cellPadding),
+        cornerRadius: Math.round(options.cornerRadius),
+      };
+      // One mask for every tile: they are all the same size.
+      const box = cellBoxes(rendered.length, geometry, style.cellPadding)[0];
+      if (!box) throw new Error('Could not work out the tile size for the background');
+      maskPath = path.join(options.outDir, 'cell-mask.png');
+      await runFfmpeg(roundedMaskArgs(box.width, box.height, style.cornerRadius, maskPath), {
+        label: 'drawing the rounded-corner mask',
+        verbose: options.verbose,
+      });
+    }
+
+    // The mix is normalised as its own programme. Each track was taken to the
+    // target on its own, so summing them lands about 10*log10(N) dB hotter --
+    // four voices at -16 LUFS mix to roughly -10 and can clip.
+    let mixStages: string[] | undefined;
+    if (enhancedWavs.length > 0) {
+      const target = { ...DEFAULT_LOUDNESS, i: options.lufs };
+      const stderr = await runFfmpegCapture(
+        mixMeasureArgs(enhancedWavs, mixNormalizeStages(target, null, 48_000, true)),
+        { label: 'measuring the mix' },
+      );
+      const measured = parseLoudnormJson(stderr);
+      const usable = measured !== null && measurementIsUsable(measured);
+      mixStages = mixNormalizeStages(target, usable ? measured : null);
+      console.log(
+        `${DIM}  mix measured ${measured?.inputI ?? 'nothing usable'} LUFS, ` +
+          `normalising to ${options.lufs}${RESET}`,
+      );
+    }
+
+    written.push(
+      await renderGrid(rendered, options.outDir, geometry, plan.durationMs, options.verbose, {
+        style,
+        maskPath,
+        labels: labelStyle ?? undefined,
+        audioFiles: enhancedWavs.length > 0 ? enhancedWavs : undefined,
+        mixStages,
+      }),
+    );
   }
 
   const reportPath = path.join(options.outDir, 'report.txt');
-  const report = buildReport(plan, timeline.originServer, written, sizes, canvases);
+  const report = buildReport(plan, timeline.originServer, written, sizes, canvases, sample);
   await writeFile(reportPath, `${report}\n`, 'utf8');
   console.log(`\n${report}`);
   console.log(`\n${GREEN}Done.${RESET} Report written to ${reportPath}`);

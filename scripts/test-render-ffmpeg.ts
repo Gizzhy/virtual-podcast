@@ -25,16 +25,28 @@ import path from 'node:path';
 import { buildSessionTimeline } from '../src/lib/sessions/segments';
 import { buildRenderPlan, type ParticipantPlan } from '../src/lib/render/plan';
 import {
+  cellBoxes,
+  enhancePassArgs,
   gridArgs,
+  mixMeasureArgs,
   nativeCanvas,
   participantArgs,
   remuxArgs,
+  roundedMaskArgs,
   videoEncoderArgs,
   HARDWARE_ENCODER,
   type GridTile,
   type ParticipantOutputs,
   type RenderGeometry,
 } from '../src/lib/render/commands';
+import {
+  enhanceStages,
+  measurementIsUsable,
+  mixNormalizeStages,
+  parseLoudnormJson,
+  DEFAULT_LOUDNESS,
+} from '../src/lib/render/audio';
+import { sliceRenderPlan } from '../src/lib/render/plan';
 import { probe } from './lib/ffprobe';
 import { runFfmpeg } from './lib/ffmpeg';
 import type { RecordingTrack, Session } from '../src/types';
@@ -136,6 +148,79 @@ async function meanVolumeDb(file: string, startMs: number, durationMs: number): 
   const match = /mean_volume:\s*(-?\d+(?:\.\d+)?) dB/.exec(stderr);
   if (!match?.[1]) throw new Error(`volumedetect said nothing useful:\n${stderr.slice(-800)}`);
   return Number(match[1]);
+}
+
+/** Read raw bytes from ffmpeg's stdout, for pixel probing. */
+function ffmpegStdout(args: readonly string[]): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', '-v', 'error', ...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const chunks: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    let stderr = '';
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve(Buffer.concat(chunks));
+      else reject(new Error(`ffmpeg exited ${code}: ${stderr.trim().slice(-400)}`));
+    });
+  });
+}
+
+/**
+ * Sample a 2x2 patch and average it to one value.
+ *
+ * Not 1x1, which is what you would expect to write: crop rounds its output
+ * down to the chroma grid of the input, so on yuv420p a width of 1 becomes 0
+ * and the filter refuses to configure. Even coordinates for the same reason.
+ * Averaging four pixels also takes the edge off compression noise.
+ */
+function patchFilter(x: number, y: number): string {
+  const ex = Math.max(0, Math.floor(x / 2) * 2);
+  const ey = Math.max(0, Math.floor(y / 2) * 2);
+  return `crop=w=2:h=2:x=${ex}:y=${ey},scale=1:1`;
+}
+
+/** One pixel of one frame, as RGB. */
+async function pixelAt(
+  file: string,
+  x: number,
+  y: number,
+  atSeconds: number,
+): Promise<[number, number, number]> {
+  const raw = await ffmpegStdout([
+    '-ss', atSeconds.toFixed(3), '-i', file,
+    '-vf', patchFilter(x, y),
+    '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
+  ]);
+  if (raw.length < 3) throw new Error(`no pixel came back from ${file} at ${x},${y}`);
+  return [raw[0] ?? 0, raw[1] ?? 0, raw[2] ?? 0];
+}
+
+/** One pixel of a greyscale image. */
+async function greyAt(file: string, x: number, y: number): Promise<number> {
+  const raw = await ffmpegStdout([
+    '-i', file, '-vf', patchFilter(x, y),
+    '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-',
+  ]);
+  return raw[0] ?? -1;
+}
+
+function near(actual: readonly number[], expected: readonly number[], tolerance: number): boolean {
+  return actual.every((value, index) => Math.abs(value - (expected[index] ?? 0)) <= tolerance);
+}
+
+/** Integrated loudness of a file, measured the same way the chain targets it. */
+async function measureLoudness(file: string): Promise<number | null> {
+  const stderr = await ffmpegStderr([
+    '-i', file, '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11:dual_mono=true:print_format=json',
+    '-f', 'null', '-',
+  ]);
+  const parsed = parseLoudnormJson(stderr);
+  return parsed && measurementIsUsable(parsed) ? parsed.inputI : null;
 }
 
 /** A synthetic "recording": colour bars and a tone, in the container we capture to. */
@@ -443,6 +528,206 @@ async function main(): Promise<void> {
         'hw: the argument list carries no x264-only options',
         !videoEncoderArgs(hwGeometry, 18).includes('-crf'),
       );
+    }
+    // ── Audio enhancement ─────────────────────────────────────────────────
+    {
+      const rawWav = outputs.get('alex')?.wav;
+      if (!rawWav) throw new Error('no raw wav for alex');
+      const enhanced = path.join(outDir, 'tracks', 'alex.enhanced.wav');
+
+      const measureStages = enhanceStages({
+        level: 'light',
+        denoiser: { kind: 'afftdn' },
+        measuring: true,
+      });
+      const stderr = await ffmpegStderr(enhancePassArgs(rawWav, measureStages, null));
+      const measured = parseLoudnormJson(stderr);
+      check('enhance: the measuring pass reports a loudness', measured !== null,
+        measured ? `${measured.inputI} LUFS` : 'nothing');
+
+      const applyStages = enhanceStages({
+        level: 'light',
+        denoiser: { kind: 'afftdn' },
+        measured: measured && measurementIsUsable(measured) ? measured : null,
+      });
+      await runFfmpeg(enhancePassArgs(rawWav, applyStages, enhanced), { label: 'enhancing alex' });
+
+      const probedEnhanced = await probe(enhanced);
+      const enhancedAudio = probedEnhanced.streams.find((s) => s.codec_type === 'audio');
+      check(
+        'enhance: still mono 48 kHz PCM, matching the raw track beside it',
+        enhancedAudio?.channels === 1 && enhancedAudio?.sample_rate === '48000',
+        `${enhancedAudio?.channels}ch ${enhancedAudio?.sample_rate}Hz`,
+      );
+      // loudnorm runs internally at 192 kHz; forgetting to resample would show
+      // up right here as a file four times the size.
+      const enhancedDuration = Math.round(Number(probedEnhanced.format.duration) * 1_000);
+      check(
+        'enhance: same length as the raw track',
+        Math.abs(enhancedDuration - plan.durationMs) <= 120,
+        `${enhancedDuration}ms vs ${plan.durationMs}ms`,
+      );
+
+      const loudness = await measureLoudness(enhanced);
+      check(
+        'enhance: lands on the -16 LUFS target',
+        loudness !== null && Math.abs(loudness - -16) <= 1.5,
+        loudness === null ? 'unmeasurable' : `${loudness} LUFS`,
+      );
+
+      // The raw file must be exactly as it was.
+      const rawAfter = await probe(rawWav);
+      check(
+        'enhance: the raw wav is untouched',
+        rawAfter.streams.find((s) => s.codec_type === 'audio')?.codec_name === 'pcm_s16le' &&
+          (await stat(rawWav)).size === 864_078,
+        `${(await stat(rawWav)).size} bytes`,
+      );
+
+      // Alignment must survive the audio chain: the crash gap stays a gap.
+      for (const region of pieceRegions(alex)) {
+        const margin = Math.min(200, region.durationMs / 4);
+        const durationMs = region.durationMs - margin * 2;
+        if (durationMs <= 100) continue;
+        const db = await meanVolumeDb(enhanced, region.startMs + margin, durationMs);
+        check(
+          `enhance: ${region.kind} at ${Math.round(region.startMs)}ms is still where it was`,
+          region.kind === 'gap' ? db < -60 : db > -30,
+          `${db} dBFS`,
+        );
+      }
+
+      // Enhancing the other track too, so the mix can be checked.
+      const samRaw = outputs.get('sam')?.wav;
+      if (!samRaw) throw new Error('no raw wav for sam');
+      const samEnhanced = path.join(outDir, 'tracks', 'sam.enhanced.wav');
+      const samMeasure = await ffmpegStderr(enhancePassArgs(samRaw, measureStages, null));
+      const samMeasured = parseLoudnormJson(samMeasure);
+      await runFfmpeg(
+        enhancePassArgs(
+          samRaw,
+          enhanceStages({
+            level: 'light',
+            denoiser: { kind: 'afftdn' },
+            measured: samMeasured && measurementIsUsable(samMeasured) ? samMeasured : null,
+          }),
+          samEnhanced,
+        ),
+      );
+
+      // Two tracks each at -16 LUFS sum to about -13. The mix needs its own
+      // normalisation, which is what this measures.
+      const mixStderr = await ffmpegStderr(
+        mixMeasureArgs([enhanced, samEnhanced], mixNormalizeStages(DEFAULT_LOUDNESS, null, 48_000, true)),
+      );
+      const mixMeasured = parseLoudnormJson(mixStderr);
+      check('enhance: the summed mix is measurable', mixMeasured !== null,
+        mixMeasured ? `${mixMeasured.inputI} LUFS` : 'nothing');
+
+      const gridWithAudio = path.join(outDir, 'final-enhanced.mp4');
+      await runFfmpeg(
+        gridArgs(tiles, plan.durationMs, gridWithAudio, GEOMETRY, {
+          audioFiles: [enhanced, samEnhanced],
+          mixStages: mixNormalizeStages(
+            DEFAULT_LOUDNESS,
+            mixMeasured && measurementIsUsable(mixMeasured) ? mixMeasured : null,
+          ),
+        }),
+        { label: 'grid with enhanced audio' },
+      );
+      const mixLoudness = await measureLoudness(gridWithAudio);
+      check(
+        'enhance: the finished mix is normalised, not summed hot',
+        mixLoudness !== null && Math.abs(mixLoudness - -16) <= 2,
+        mixLoudness === null ? 'unmeasurable' : `${mixLoudness} LUFS`,
+      );
+    }
+
+    // ── --sample ──────────────────────────────────────────────────────────
+    {
+      // A window straddling Alex's crash gap: 1s of recording, the gap, then
+      // the rest. Everybody must be cut to the same window.
+      const sampled = sliceRenderPlan(plan, 3_000, 4_000);
+      const sampleOut: ParticipantOutputs = {
+        mp4: path.join(outDir, 'tracks', 'alex-sample.mp4'),
+        wav: path.join(outDir, 'tracks', 'alex-sample.wav'),
+      };
+      const canvas = canvases.get('alex');
+      if (!canvas) throw new Error('no canvas');
+      await runFfmpeg(
+        participantArgs(sampled.participants.find((p) => p.slug === 'alex')!, files, sampleOut, {
+          ...GEOMETRY,
+          width: canvas.width,
+          height: canvas.height,
+        }),
+        { label: 'alex sample' },
+      );
+      const sampleProbe = await probe(sampleOut.mp4);
+      const sampleMs = Math.round(Number(sampleProbe.format.duration) * 1_000);
+      check('sample: the render is the length asked for',
+        Math.abs(sampleMs - 4_000) <= 80, `${sampleMs}ms`);
+
+      // The sample started 3s in, so the first second is still recording and
+      // the gap begins at 1008ms into the sample.
+      const beforeGap = await meanVolumeDb(sampleOut.wav, 200, 600);
+      const insideGap = await meanVolumeDb(sampleOut.wav, 1_300, 600);
+      check('sample: the window starts where it was told', beforeGap > -30, `${beforeGap} dBFS`);
+      check('sample: and the crash gap is still in the right place',
+        insideGap < -80, `${insideGap} dBFS`);
+    }
+
+    // ── Background, rounded corners and labels ────────────────────────────
+    {
+      const boxes = cellBoxes(tiles.length, GEOMETRY, 24);
+      const box = boxes[0];
+      if (!box) throw new Error('no cell box');
+
+      const maskPath = path.join(outDir, 'cell-mask.png');
+      await runFfmpeg(roundedMaskArgs(box.width, box.height, 40, maskPath), { label: 'mask' });
+      const maskProbe = await probe(maskPath);
+      const maskStream = maskProbe.streams.find((s) => s.codec_type === 'video');
+      check('mask: matches the tile size',
+        maskStream?.width === box.width && maskStream?.height === box.height,
+        `${maskStream?.width}x${maskStream?.height}`);
+      check('mask: the corner is cut away', (await greyAt(maskPath, 1, 1)) < 10,
+        String(await greyAt(maskPath, 1, 1)));
+      check('mask: the middle is kept',
+        (await greyAt(maskPath, Math.floor(box.width / 2), Math.floor(box.height / 2))) > 245);
+      // A point on the straight edge, well away from any corner, must survive.
+      check('mask: straight edges stay square',
+        (await greyAt(maskPath, Math.floor(box.width / 2), 1)) > 245,
+        String(await greyAt(maskPath, Math.floor(box.width / 2), 1)));
+
+      const MAGENTA = [255, 0, 255] as const;
+      const framed = path.join(outDir, 'final-framed.mp4');
+      await runFfmpeg(
+        gridArgs(tiles, plan.durationMs, framed, GEOMETRY, {
+          style: { background: '#ff00ff', cellPadding: 24, cornerRadius: 40 },
+          maskPath,
+        }),
+        { label: 'framed grid' },
+      );
+      const framedProbe = await probe(framed);
+      const framedVideo = framedProbe.streams.find((s) => s.codec_type === 'video');
+      check('background: the frame is still 1920x1080',
+        framedVideo?.width === 1920 && framedVideo?.height === 1080,
+        `${framedVideo?.width}x${framedVideo?.height}`);
+
+      // The padding strip at the very edge is background, and so is the area
+      // outside a tile's rounded corner. The middle of a tile is not.
+      const edge = await pixelAt(framed, 4, 4, 2);
+      check('background: shows in the padding at the frame edge', near(edge, MAGENTA, 24),
+        `rgb(${edge.join(',')})`);
+      const corner = await pixelAt(framed, box.x + 3, box.y + 3, 2);
+      check('background: shows through the rounded corner', near(corner, MAGENTA, 24),
+        `rgb(${corner.join(',')})`);
+      const middle = await pixelAt(framed, box.x + Math.floor(box.width / 2), box.y + Math.floor(box.height / 2), 2);
+      check('background: does not show through the tile itself', !near(middle, MAGENTA, 60),
+        `rgb(${middle.join(',')})`);
+      // The straight edge of a tile must be the tile, not the background.
+      const tileEdge = await pixelAt(framed, box.x + Math.floor(box.width / 2), box.y + 2, 2);
+      check('background: tiles keep their straight edges', !near(tileEdge, MAGENTA, 60),
+        `rgb(${tileEdge.join(',')})`);
     }
   } finally {
     await rm(workDir, { recursive: true, force: true });

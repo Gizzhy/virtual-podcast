@@ -21,6 +21,8 @@ Chrome on macOS or Windows. Headphones required — see "Why headphones" below.
 | 3 | R2 multipart upload, crash recovery, progress, "safe to leave" | **done** |
 | 4 | Clock offset, server-time stamps, countdown beep, segments, `/sessions` | **done** |
 | 5 | ffmpeg render script: aligned tracks + grid video | **done** |
+| 6 | Render polish: audio enhancement, frame background, labels | **done** |
+| 7 | Per-person video backgrounds, live call only (LiveKit processors) | not started |
 
 ---
 
@@ -313,6 +315,16 @@ renders/<sessionId>/
 | `--preset <name>` | x264 preset. Default `medium`. See "How long it takes". |
 | `--crf <n>` | Quality, 0–51. Default 18. The grid uses two steps lighter. |
 | `--hw` | Encode with Apple VideoToolbox. Falls back with a message. |
+| `--enhance <level>` | `off`, `light` (default) or `strong`. See below. |
+| `--lufs <n>` | Loudness target. Default −16. |
+| `--rnnoise-model <p>` | A `.rnnn` model for `arnndn`. Without one, `afftdn`. |
+| `--sample <dur>` | Render only this much, e.g. `30s`. For A/B-ing settings. |
+| `--sample-at <time>` | Where the sample starts. Default a third into the session. |
+| `--background <p\|#hex>` | Image or colour behind the grid. |
+| `--cell-padding <px>` | Gap around each tile. Default 24. |
+| `--corner-radius <px>` | Tile corner radius. Default 24. |
+| `--labels` | Draw each person's name on their tile. |
+| `--label-font <path>` | A TrueType font for the labels. |
 | `--tracks-only` | Skip the grid. |
 | `--purge` | Delete this session's objects from R2 afterwards. Asks first. |
 | `--yes` | Do not ask before purging. |
@@ -462,6 +474,147 @@ the hardware output is H.264 at the same resolution and length — and that ever
 gap is still silent at the same place, because an encoder swap must not move
 anything.
 
+---
+
+## Phase 6: polish
+
+Everything in this section is **optional output**. The upload in R2 and the raw
+`tracks/<name>.wav` are the record of what was said and nothing here writes over
+them. That separation is deliberate: noise reduction and compression are
+judgement calls that sound different on every voice and every room, and a
+judgement call should never be the only copy you have.
+
+### `--enhance off|light|strong`
+
+Default is `light`. Per track, in this order:
+
+1. **High-pass at 80 Hz.** Rumble, desk bumps and handling noise live below it.
+   First, so neither of the next two stages wastes effort on them.
+2. **Noise reduction.** RNNoise (`arnndn`) when a model is available, else
+   spectral subtraction (`afftdn`). Before compression, so the compressor does
+   not pull the noise floor up between words.
+3. **Gentle compression** (`acompressor`), to even out someone drifting off-mic.
+4. **Two-pass loudness normalisation** to −16 LUFS, true peak −1.5 dBTP. Last,
+   so it measures what will actually be heard.
+
+| | `light` | `strong` |
+|---|---|---|
+| Noise reduction | 10 dB, floor −40 | 20 dB, floor −30 |
+| Compression | 3:1 above −18 dBFS | 4:1 above −20 dBFS |
+| Makeup | ~+2.9 dB | ~+5.1 dB |
+
+`light` is meant to be inaudible as processing. `strong` trades that for a
+noisier room and **will** pump and smear sibilance on some voices — which is
+what `--sample` is for.
+
+Output goes to `tracks/<name>.enhanced.wav` and is what `final.mp4` uses. The
+per-person `tracks/<name>.mp4` keeps its **raw** audio, so the mp4 stays an
+honest reference and you choose which audio to pair with the picture in the
+edit. A consequence worth knowing: with enhancement on, `final.mp4` does not
+have the same audio as the `.mp4` tracks beside it.
+
+**Why two passes.** `loudnorm` can only normalise accurately once it knows what
+it is normalising: the first pass measures and writes nothing, the second
+applies one known gain. A single pass rides the level as it goes, which on
+speech means it pumps. Audio-only, so measuring twice is cheap next to the
+video.
+
+**The mix gets its own normalisation.** Each track is taken to −16 LUFS on its
+own, so summing N of them lands about 10·log₁₀(N) dB hotter — four voices mix
+to roughly −10 and can clip. The grid measures and normalises the finished mix
+as its own programme, with a limiter behind it.
+
+Measured on a real session, where the raw tracks were very quiet:
+
+| | Raw | Enhanced |
+|---|---|---|
+| `w1.wav` | −53.5 LUFS | −16.07 LUFS |
+| `gideon-akinlotan.wav` | −48.2 LUFS | −16.00 LUFS |
+| `final.mp4` mix | — | −16.01 LUFS |
+
+That is a 32–37 dB lift, which is a lot of gain to put on anything. At that
+level the noise reduction is doing real work and you should listen to a sample
+before trusting an hour of it.
+
+### RNNoise
+
+`arnndn` is better than spectral subtraction on fan noise, room tone and a
+fridge two rooms away — but ffmpeg ships the filter with **no model**, and a
+`.rnnn` file has to come from somewhere else. The script looks for
+`models/sh.rnnn` (then `bd`, `cb`, `mp`) or whatever `--rnnoise-model` points
+at, validates it by running it, and falls back to `afftdn` with a note if there
+is nothing usable. Models come from the `rnnoise-models` collections published
+alongside RNNoise; drop one in `models/` and it is picked up.
+
+### `--sample`, for A/B-ing by ear
+
+```
+npm run render -- <sessionId> --sample 30s --enhance strong
+```
+
+Renders thirty seconds instead of an hour. The window is applied **identically
+to every participant**, so everyone stays in sync inside it — slice each person
+separately and you would be comparing two different moments.
+
+The default start is a third of the way in, not the beginning: the opening of a
+session is the countdown, people settling, and somebody asking whether it is
+recording. It is deterministic, so two renders of the same session sample the
+same seconds and can actually be compared. `--sample-at 4m30s` to choose.
+
+**One caveat.** Loudness measured over thirty seconds is not loudness measured
+over an hour, so a sample tells you what the *chain* sounds like, not what the
+final level will be. And `--purge` is refused with `--sample`, since deleting
+the originals after rendering a few seconds of them is not something any
+combination of flags should quietly do.
+
+### `--background`
+
+```
+npm run render -- <sessionId> --background art/backdrop.jpg --labels
+```
+
+An image is scaled to cover 1920×1080 and cropped, so it fills the frame
+whatever shape it arrived in; `#rrggbb` gives a flat colour instead. Tiles are
+inset by `--cell-padding` and get rounded corners.
+
+ffmpeg has no rounded-corner filter. Building the shape with `geq` per frame
+would work and would also be the slowest thing in the render, since `geq`
+evaluates an expression for every pixel of every frame. Instead the shape is
+drawn **once** into a greyscale mask (`cell-mask.png`) and merged into each tile
+with `alphamerge`.
+
+With a background the grid is composited with `overlay` rather than `xstack`,
+because `xstack` cannot blend alpha. That is real per-frame work that the plain
+path does not do, so expect the grid pass to be slower — and with `--hw` the
+filter graph, not the encoder, becomes the bottleneck.
+
+### `--labels`
+
+Names are drawn with `drawtext` onto the finished composite, never onto a tile,
+so a rounded corner cannot clip the text.
+
+**This needs an ffmpeg built with freetype, and not every build has one.** The
+ffmpeg on this machine does not:
+
+```
+--labels needs ffmpeg's drawtext filter, and this build does not have it
+(it was compiled without freetype).
+Fix it with:  brew install ffmpeg
+```
+
+The check runs **before anything is downloaded** and stops the run. Unlike a
+missing hardware encoder, which just means a slower render, a name silently
+missing from a video you are about to publish is a different kind of problem.
+Fonts are looked for in the usual macOS places, or `--label-font`.
+
+### What is not here
+
+Per-person video backgrounds — greenscreen replacement, blur — are **Phase 7**,
+and belong to the live call only, through LiveKit track processors. Recordings
+stay clean.
+
+---
+
 ### Tests
 
 `npm run test:render` checks the placement arithmetic: crash gaps, clock
@@ -474,6 +627,13 @@ somebody two seconds out produces a file that plays perfectly and is useless,
 and only measuring the result catches it. Needs ffmpeg on your PATH.
 
 `npm run test:all` runs everything, including that one.
+
+For Phase 6 the end-to-end test goes further than checking that ffmpeg did not
+error. It measures the enhanced track's loudness against the −16 LUFS target,
+re-measures every gap to prove the audio chain moved nothing, and **samples
+individual pixels** of the framed grid: the frame edge and the area outside a
+tile's rounded corner must be the background colour, and the middle of a tile
+must not be.
 
 ---
 
@@ -1078,3 +1238,81 @@ Needs ffmpeg: `brew install ffmpeg`.
 - Is `--nudge` granular enough, or do you want it on segments as well as whole
   people?
 - Is `--hw` quality good enough to be the default, or should it stay opt-in?
+
+---
+
+## Testing Phase 6
+
+Nothing in this phase can be judged by reading a log. All of it is "does it
+sound right" and "does it look right", so the steps below are mostly about
+getting you to a short file you can actually listen to.
+
+### A. The offline tests
+
+1. `npm test` — 240 assertions. All must pass.
+2. `npm run test:render:ffmpeg` — 56 assertions that render real files and then
+   measure them: loudness against the target, every gap still silent, and
+   pixels of the framed grid in the padding, through a rounded corner, and in
+   the middle of a tile.
+
+### B. Audio, on a sample
+
+3. `npm run render -- <sessionId> --sample 30s --out renders/light`
+4. `npm run render -- <sessionId> --sample 30s --enhance strong --out renders/strong`
+5. `npm run render -- <sessionId> --sample 30s --enhance off --out renders/raw`
+6. Listen to `tracks/<name>.enhanced.wav` in each, against
+   `renders/raw/tracks/<name>.wav`. Both samples are the same thirty seconds,
+   so this is a fair comparison.
+7. What to listen for, in this order: does `strong` pump or breathe on anybody;
+   does sibilance smear; does the room tone get *worse* between words rather
+   than better; and is anybody's voice now louder than their performance.
+8. Check `final.mp4` in each: the mix should sit at the same level in all of
+   them, not get louder as more voices are added.
+
+### C. RNNoise, if you want it
+
+9. Put a `.rnnn` model in `models/`. The run should say
+   `RNNoise (models/sh.rnnn)` instead of `afftdn (no RNNoise model found)`.
+10. A/B it against `afftdn` on the same sample. Keep whichever sounds less
+    processed, not whichever removes more noise.
+
+### D. The frame
+
+11. `npm run render -- <sessionId> --sample 30s --background '#101014' --out renders/dark`
+12. Then with a real image: `--background art/backdrop.jpg`. It should fill the
+    frame without stretching anybody.
+13. Check the rounded corners at the tile edges, and that the padding shows the
+    background rather than black.
+14. `--cell-padding 48 --corner-radius 64` for a stronger look; `0` for both
+    turns it back into a flush grid on a coloured field.
+
+### E. Labels
+
+15. `npm run render -- <sessionId> --sample 30s --background '#101014' --labels`
+16. **On this machine that will stop immediately** with an instruction to
+    `brew install ffmpeg`, because the current build has no freetype. That
+    message is the expected result until ffmpeg is replaced.
+17. After installing a full ffmpeg, confirm with
+    `ffmpeg -filters | grep drawtext`, then re-run step 15. Names should sit
+    inside the bottom-left of each tile, on a translucent box.
+
+### F. The real render
+
+18. Once you are happy with the settings, drop `--sample` and render the whole
+    session. Compare the length and the gap positions against the Phase 5
+    render to be sure nothing moved.
+19. Confirm `tracks/<name>.wav` is byte-identical to the Phase 5 one — the raw
+    tracks must not have changed.
+
+### What I would like to know from your run
+
+- Is `light` inaudible as processing on your voices, and is `strong` usable at
+  all or does it need backing off?
+- The raw tracks measured around −50 LUFS. Is that normal for your setup, or
+  was that session unusually quiet? It decides how much the gain matters.
+- Should the per-person `.mp4` carry enhanced audio too, or is keeping it raw
+  the right call?
+- Is −16 LUFS the right target for where you are publishing?
+- Does the background and rounded-corner look work, and is 24 px padding about
+  right?
+- How much slower was the grid pass with `--background`?

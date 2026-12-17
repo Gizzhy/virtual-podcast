@@ -309,3 +309,77 @@ export function xstackLayout(layout: GridLayout, cellWidth: number, cellHeight: 
   }
   return cells.join('|');
 }
+
+/**
+ * Cut the plan down to one window of the session.
+ *
+ * For `--sample`: rendering thirty seconds instead of an hour turns an audio
+ * settings comparison from an afternoon into a coffee break.
+ *
+ * The window is applied identically to every participant, so everyone stays in
+ * sync inside the sample. That is the only way an A/B of two renders means
+ * anything — slice each person independently and you are comparing two
+ * different moments.
+ */
+export function sliceRenderPlan(plan: RenderPlan, startMs: number, durationMs: number): RenderPlan {
+  const from = Math.max(0, Math.round(startMs));
+  const to = Math.min(plan.durationMs, from + Math.round(durationMs));
+  const window = Math.max(0, to - from);
+  if (window === 0) {
+    throw new Error(
+      `A ${Math.round(durationMs)}ms sample starting at ${from}ms falls outside this ` +
+        `${Math.round(plan.durationMs)}ms session.`,
+    );
+  }
+
+  const participants = plan.participants.map((participant) => {
+    const pieces: Piece[] = [];
+    let recordedMs = 0;
+    let blackMs = 0;
+    let cursor = 0;
+
+    for (const piece of participant.pieces) {
+      const pieceStart = cursor;
+      const pieceEnd = cursor + piece.durationMs;
+      cursor = pieceEnd;
+
+      // Entirely outside the window.
+      if (pieceEnd <= from || pieceStart >= to) continue;
+
+      const headCut = Math.max(0, from - pieceStart);
+      const tailCut = Math.max(0, pieceEnd - to);
+      const kept = piece.durationMs - headCut - tailCut;
+      if (kept <= 0) continue;
+
+      if (piece.kind === 'gap') {
+        pieces.push({ kind: 'gap', durationMs: kept });
+        blackMs += kept;
+      } else {
+        pieces.push({
+          ...piece,
+          // Cutting the window's head means starting further into the file.
+          trimStartMs: piece.trimStartMs + headCut,
+          durationMs: kept,
+        });
+        recordedMs += kept;
+      }
+    }
+
+    return { ...participant, pieces, recordedMs, blackMs };
+  });
+
+  return { ...plan, durationMs: window, participants };
+}
+
+/**
+ * Where to take a sample from, when nobody said.
+ *
+ * A third of the way in, rather than the start: the opening of a session is
+ * the countdown, people settling and someone asking whether it is recording,
+ * which tells you nothing about how the room sounds. Deterministic, so two
+ * renders of the same session sample the same seconds and can be compared.
+ */
+export function defaultSampleStart(durationMs: number, sampleMs: number): number {
+  const third = Math.floor(durationMs / 3);
+  return Math.max(0, Math.min(third, Math.max(0, durationMs - sampleMs)));
+}

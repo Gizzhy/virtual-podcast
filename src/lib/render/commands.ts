@@ -1,4 +1,5 @@
 import { gridLayout, xstackLayout, type ParticipantPlan } from './plan';
+import { escapeFilterValue } from './audio';
 
 /**
  * ffmpeg argument lists, built as data.
@@ -267,80 +268,207 @@ export function participantArgs(
 export interface GridTile {
   readonly slug: string;
   readonly mp4: string;
+  /** Shown by --labels. Falls back to the slug. */
+  readonly displayName?: string;
 }
 
 /** Stack the finished per-person tracks into one grid. */
+export interface GridOptions {
+  /** Background image or colour, with tile padding and rounded corners. */
+  readonly style?: FrameStyle;
+  /** Path to the rounded-corner mask, required when style is set. */
+  readonly maskPath?: string;
+  /** Draw each person's name on their tile. */
+  readonly labels?: LabelStyle;
+  /**
+   * Audio to mix instead of the tiles' own.
+   *
+   * Used for enhanced tracks: the tile mp4s deliberately keep their raw audio,
+   * so the polished mix has to be built from the separate wavs.
+   */
+  readonly audioFiles?: readonly string[];
+  /** Extra stages applied to the mix, e.g. loudness normalisation. */
+  readonly mixStages?: readonly string[];
+}
+
+/**
+ * Stack the finished per-person tracks into one grid.
+ *
+ * Two ways of assembling it. Without a background, xstack butts the cells
+ * together, which is fast and exactly fills the frame. With one, each tile is
+ * inset, given rounded corners through an alpha mask, and composited onto the
+ * background with overlay — which costs real time per frame, because alpha
+ * compositing is per-pixel work that xstack never has to do.
+ */
 export function gridArgs(
   tiles: readonly GridTile[],
   durationMs: number,
   output: string,
   geometry: RenderGeometry = DEFAULT_GEOMETRY,
+  options: GridOptions = {},
 ): string[] {
   if (tiles.length === 0) throw new Error('The grid needs at least one track');
+  if (options.style && !options.maskPath) {
+    throw new Error('A background needs a rounded-corner mask; build one with roundedMaskArgs');
+  }
+  if (options.audioFiles && options.audioFiles.length !== tiles.length) {
+    throw new Error(
+      `Got ${options.audioFiles.length} audio file(s) for ${tiles.length} tile(s); they must match`,
+    );
+  }
 
   const { width, height, fps } = geometry;
   // The grid is a reference copy, not an editing master, so it is encoded a
   // notch lighter than the per-person tracks.
   const crf = (geometry.crf ?? 18) + 2;
-  const layout = gridLayout(tiles.length);
-  const cellWidth = even(width / layout.cols);
-  const cellHeight = even(height / layout.rows);
+  const duration = seconds(durationMs);
 
   const args: string[] = ['-y'];
   const filters: string[] = [];
-  const cells: string[] = [];
   let input = 0;
 
+  // Video from the tiles, audio from the tiles unless replaced.
+  const tileInputs: number[] = [];
   for (const tile of tiles) {
     args.push('-i', tile.mp4);
-    filters.push(
-      `[${input}:v]scale=${cellWidth}:${cellHeight}:force_original_aspect_ratio=decrease,` +
-        `pad=${cellWidth}:${cellHeight}:(ow-iw)/2:(oh-ih)/2,setsar=1[c${input}]`,
-    );
-    cells.push(`[c${input}]`);
+    tileInputs.push(input);
     input += 1;
   }
 
-  const audioInputs = tiles.map((_tile, index) => `[${index}:a]`).join('');
+  const audioLabels: string[] = [];
+  if (options.audioFiles) {
+    for (const file of options.audioFiles) {
+      args.push('-i', file);
+      audioLabels.push(`[${input}:a]`);
+      input += 1;
+    }
+  } else {
+    for (const index of tileInputs) audioLabels.push(`[${index}:a]`);
+  }
 
-  // Empty cells, e.g. five people in a 3x2: xstack wants a full rectangle.
-  for (let blank = 0; blank < layout.blanks; blank += 1) {
-    args.push(
-      '-f',
-      'lavfi',
-      '-t',
-      seconds(durationMs),
-      '-i',
-      `color=c=black:s=${cellWidth}x${cellHeight}:r=${fps}`,
-    );
-    filters.push(`[${input}:v]setsar=1[c${input}]`);
-    cells.push(`[c${input}]`);
+  if (options.style) {
+    const { style } = options;
+    const boxes = cellBoxes(tiles.length, geometry, style.cellPadding);
+
+    // Background: an image is scaled to cover and cropped, so it fills the
+    // frame without distortion whatever shape it arrived in.
+    if (isHexColour(style.background)) {
+      args.push(
+        '-f',
+        'lavfi',
+        '-t',
+        duration,
+        '-i',
+        `color=c=${hexToFfmpegColour(style.background)}:s=${width}x${height}:r=${fps}`,
+      );
+      filters.push(`[${input}:v]setsar=1,format=rgba[bg0]`);
+    } else {
+      args.push('-loop', '1', '-framerate', String(fps), '-t', duration, '-i', style.background);
+      filters.push(
+        `[${input}:v]scale=${width}:${height}:force_original_aspect_ratio=increase,` +
+          `crop=${width}:${height},setsar=1,format=rgba[bg0]`,
+      );
+    }
     input += 1;
-  }
 
-  const cellCount = layout.cols * layout.rows;
-  if (cellCount === 1) {
-    filters.push(`${cells.join('')}null[grid]`);
-  } else {
+    // One mask, split so each cell can have its own copy: a filter output can
+    // only be consumed once.
+    args.push('-loop', '1', '-framerate', String(fps), '-t', duration, '-i', options.maskPath!);
+    const maskInput = input;
+    input += 1;
     filters.push(
-      `${cells.join('')}xstack=inputs=${cellCount}:` +
-        `layout=${xstackLayout(layout, cellWidth, cellHeight)}[grid]`,
+      `[${maskInput}:v]format=gray,split=${tiles.length}` +
+        boxes.map((_box, index) => `[m${index}]`).join(''),
     );
+
+    boxes.forEach((box, index) => {
+      filters.push(
+        `[${tileInputs[index]}:v]scale=${box.width}:${box.height}:force_original_aspect_ratio=decrease,` +
+          `pad=${box.width}:${box.height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgba[t${index}]`,
+      );
+      filters.push(`[t${index}][m${index}]alphamerge[r${index}]`);
+      filters.push(`[bg${index}][r${index}]overlay=${box.x}:${box.y}[bg${index + 1}]`);
+    });
+
+    filters.push(`[bg${tiles.length}]format=yuv420p[composited]`);
+  } else {
+    const layout = gridLayout(tiles.length);
+    const cellWidth = even(width / layout.cols);
+    const cellHeight = even(height / layout.rows);
+    const cells: string[] = [];
+
+    tiles.forEach((_tile, index) => {
+      filters.push(
+        `[${tileInputs[index]}:v]scale=${cellWidth}:${cellHeight}:force_original_aspect_ratio=decrease,` +
+          `pad=${cellWidth}:${cellHeight}:(ow-iw)/2:(oh-ih)/2,setsar=1[c${index}]`,
+      );
+      cells.push(`[c${index}]`);
+    });
+
+    // Empty cells, e.g. five people in a 3x2: xstack wants a full rectangle.
+    for (let blank = 0; blank < layout.blanks; blank += 1) {
+      args.push(
+        '-f',
+        'lavfi',
+        '-t',
+        duration,
+        '-i',
+        `color=c=black:s=${cellWidth}x${cellHeight}:r=${fps}`,
+      );
+      filters.push(`[${input}:v]setsar=1[c${tiles.length + blank}]`);
+      cells.push(`[c${tiles.length + blank}]`);
+      input += 1;
+    }
+
+    const cellCount = layout.cols * layout.rows;
+    if (cellCount === 1) {
+      filters.push(`${cells.join('')}null[grid]`);
+    } else {
+      filters.push(
+        `${cells.join('')}xstack=inputs=${cellCount}:` +
+          `layout=${xstackLayout(layout, cellWidth, cellHeight)}[grid]`,
+      );
+    }
+
+    // Rounding each cell to an even size can leave the stack a pixel or two
+    // short of the canvas; centre it rather than scaling it back up.
+    const stackedWidth = layout.cols * cellWidth;
+    const stackedHeight = layout.rows * cellHeight;
+    if (stackedWidth !== width || stackedHeight !== height) {
+      filters.push(`[grid]pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2[composited]`);
+    } else {
+      filters.push('[grid]null[composited]');
+    }
   }
 
-  // Rounding each cell to an even size can leave the stack a pixel or two
-  // short of the canvas; centre it rather than scaling it back up.
-  const stackedWidth = layout.cols * cellWidth;
-  const stackedHeight = layout.rows * cellHeight;
-  if (stackedWidth !== width || stackedHeight !== height) {
-    filters.push(`[grid]pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2[vout]`);
+  // Names last, drawn onto the finished composite rather than onto each tile,
+  // so a rounded corner can never clip the text.
+  if (options.labels) {
+    const { labels } = options;
+    const padding = options.style?.cellPadding ?? 0;
+    const boxes = cellBoxes(tiles.length, geometry, padding);
+    const inset = Math.round(labels.fontSize * 0.6);
+    const drawn = boxes.map((box, index) => {
+      const tile = tiles[index];
+      const text = escapeDrawtext(tile?.displayName ?? tile?.slug ?? '');
+      return (
+        `drawtext=fontfile=${escapeFilterValue(labels.fontFile)}:text='${text}':` +
+        `x=${box.x + inset}:y=${box.y + box.height - labels.fontSize - inset * 2}:` +
+        `fontsize=${labels.fontSize}:fontcolor=white:box=1:boxcolor=black@0.45:boxborderw=${inset}`
+      );
+    });
+    filters.push(`[composited]${drawn.join(',')}[vout]`);
   } else {
-    filters.push('[grid]null[vout]');
+    filters.push('[composited]null[vout]');
   }
 
   // normalize=0: amix otherwise divides every input by the number of inputs,
   // which makes a six-person mix quiet enough to sound broken.
-  filters.push(`${audioInputs}amix=inputs=${tiles.length}:duration=longest:normalize=0[aout]`);
+  const mix = `${audioLabels.join('')}amix=inputs=${audioLabels.length}:duration=longest:normalize=0`;
+  const mixStages = options.mixStages && options.mixStages.length > 0
+    ? `,${options.mixStages.join(',')}`
+    : '';
+  filters.push(`${mix}${mixStages}[aout]`);
 
   args.push(
     '-filter_complex',
@@ -356,10 +484,172 @@ export function gridArgs(
     'aac',
     '-b:a',
     '256k',
+    '-ac',
+    '1',
     '-movflags',
     '+faststart',
     output,
   );
 
   return args;
+}
+
+
+/**
+ * A rounded-rectangle alpha mask, as a single greyscale image.
+ *
+ * ffmpeg has no rounded-corner filter. Building the shape per frame with geq
+ * would work and would also be the slowest thing in the render, since geq
+ * evaluates an expression for every pixel of every frame. Drawing it once into
+ * a mask and merging that mask into each cell costs one frame of geq for the
+ * whole render.
+ *
+ * The expression: for each pixel, measure how far it lies inside the corner
+ * zone on each axis, and keep it only if that point is within the corner
+ * radius. Along the straight edges one of the two distances is zero, so the
+ * test passes and the edge stays square.
+ */
+export function roundedMaskArgs(
+  width: number,
+  height: number,
+  radius: number,
+  output: string,
+): string[] {
+  const r = Math.max(0, Math.min(radius, Math.floor(Math.min(width, height) / 2)));
+  const inside =
+    `if(lte(` +
+    `pow(max(0,${r}-min(X,W-1-X)),2)+pow(max(0,${r}-min(Y,H-1-Y)),2)` +
+    `,${r}*${r}),255,0)`;
+  return [
+    '-f',
+    'lavfi',
+    '-i',
+    `color=c=black:s=${width}x${height}`,
+    '-vf',
+    // Single-quoted so the commas and colons inside the expression are not
+    // read as filtergraph separators.
+    `format=gray,geq=lum='${inside}'`,
+    '-frames:v',
+    '1',
+    '-y',
+    output,
+  ];
+}
+
+export interface FrameStyle {
+  /** An image path, or a #rrggbb colour. */
+  readonly background: string;
+  /** Gap between a tile and the edge of its grid cell, in pixels. */
+  readonly cellPadding: number;
+  readonly cornerRadius: number;
+}
+
+export interface LabelStyle {
+  /** Absolute path to a TrueType font; drawtext cannot work without one. */
+  readonly fontFile: string;
+  readonly fontSize: number;
+}
+
+export function isHexColour(value: string): boolean {
+  return /^#?[0-9a-fA-F]{6}$/.test(value);
+}
+
+/** #rrggbb as ffmpeg wants it. */
+export function hexToFfmpegColour(value: string): string {
+  return `0x${value.replace(/^#/, '').toLowerCase()}`;
+}
+
+/**
+ * Escape a string for drawtext's text= argument.
+ *
+ * Beyond the filtergraph's own quoting, drawtext reads '%' as the start of a
+ * strftime sequence and ':' as an argument separator, so a name like "Sam: 50%"
+ * would either break the graph or render as something else entirely.
+ */
+export function escapeDrawtext(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\u2019")
+    .replace(/%/g, '\\%')
+    .replace(/:/g, '\\:');
+}
+
+export interface CellBox {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/** Where each tile sits, in output pixels. */
+export function cellBoxes(
+  count: number,
+  geometry: { readonly width: number; readonly height: number },
+  padding: number,
+): CellBox[] {
+  const layout = gridLayout(count);
+  const cellWidth = Math.floor(geometry.width / layout.cols);
+  const cellHeight = Math.floor(geometry.height / layout.rows);
+  const boxes: CellBox[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const col = index % layout.cols;
+    const row = Math.floor(index / layout.cols);
+    boxes.push({
+      x: col * cellWidth + padding,
+      y: row * cellHeight + padding,
+      width: even(cellWidth - padding * 2),
+      height: even(cellHeight - padding * 2),
+    });
+  }
+  return boxes;
+}
+
+
+/**
+ * One pass of the audio enhancement chain.
+ *
+ * Two passes are needed because loudnorm can only normalise accurately once it
+ * knows what it is normalising: the first pass measures and writes nothing,
+ * the second applies a single known gain. A one-pass loudnorm rides the level
+ * as it goes, which on speech means it pumps.
+ *
+ * Audio-only, so both passes together are a small fraction of what the video
+ * costs — measuring twice is cheap here in a way it would not be for pictures.
+ */
+export function enhancePassArgs(
+  input: string,
+  stages: readonly string[],
+  output: string | null,
+  sampleRate = 48_000,
+): string[] {
+  const args = ['-i', input, '-af', stages.join(',')];
+  if (output === null) {
+    // Measuring only. -f null still runs the whole graph and prints the stats.
+    return [...args, '-f', 'null', '-'];
+  }
+  return [
+    ...args,
+    '-c:a',
+    'pcm_s16le',
+    '-ar',
+    String(sampleRate),
+    '-ac',
+    '1',
+    '-y',
+    output,
+  ];
+}
+
+/** Measure a finished mix, for the normalisation pass that follows. */
+export function mixMeasureArgs(
+  audioFiles: readonly string[],
+  stages: readonly string[],
+): string[] {
+  const args: string[] = [];
+  for (const file of audioFiles) args.push('-i', file);
+  const labels = audioFiles.map((_file, index) => `[${index}:a]`).join('');
+  const graph =
+    `${labels}amix=inputs=${audioFiles.length}:duration=longest:normalize=0,` +
+    stages.join(',');
+  return [...args, '-filter_complex', `${graph}[out]`, '-map', '[out]', '-f', 'null', '-'];
 }

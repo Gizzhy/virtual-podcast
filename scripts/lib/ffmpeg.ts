@@ -54,3 +54,49 @@ export function runFfmpeg(args: readonly string[], options: FfmpegOptions = {}):
     });
   });
 }
+
+
+/**
+ * Run ffmpeg and hand back stderr.
+ *
+ * Some filters report their results there and nowhere else — loudnorm prints
+ * its measurements to stderr as JSON, and that measurement is the entire point
+ * of the first pass.
+ */
+export function runFfmpegCapture(
+  args: readonly string[],
+  options: FfmpegOptions = {},
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', ...args], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+
+    let stderr = '';
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+
+    child.on('error', (cause: NodeJS.ErrnoException) => {
+      if (cause.code === 'ENOENT') {
+        reject(new FfmpegMissingError('ffmpeg is not on your PATH. Install it with: brew install ffmpeg'));
+        return;
+      }
+      reject(cause);
+    });
+
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve(stderr);
+        return;
+      }
+      const detail = stderr.trim().split('\n').slice(-20).join('\n');
+      reject(
+        new Error(
+          `ffmpeg exited with ${code}${options.label ? ` while ${options.label}` : ''}` +
+            (detail ? `:\n${detail}` : ''),
+        ),
+      );
+    });
+  });
+}
