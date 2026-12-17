@@ -67,6 +67,7 @@ export interface RecordingController {
   /** Upload progress for this participant's current and recovered tracks. */
   readonly uploads: readonly UploadProgress[];
   readonly uploadedBytes: number;
+  readonly uploadInFlightBytes: number;
   readonly uploadState: UploadState;
   /** True when nothing is recording and every byte on disk is in R2. */
   readonly safeToLeave: boolean;
@@ -232,6 +233,26 @@ export function useRecording(params: Params): RecordingController {
     window.addEventListener('online', onOnline);
     return () => window.removeEventListener('online', onOnline);
   }, [participantUid, resumePending]);
+
+  /**
+   * Keep the stored-track list honest while anything is uploading.
+   *
+   * The rows under "Saved on this machine" render from the IndexedDB record,
+   * and that snapshot was only re-read on mount, on stop, and on an explicit
+   * action. So a track resuming in the background showed whatever percentage
+   * it had when the page loaded, held it for the whole recording, and then
+   * jumped to 100% the moment stop() called refreshTracks — which read exactly
+   * like an upload that had been frozen and was released by stopping. It was
+   * not: the bytes were going up the whole time, the number on screen was old.
+   */
+  const anyUploadActive = uploads.some(
+    (upload) => upload.state === 'uploading' || upload.state === 'failed',
+  );
+  useEffect(() => {
+    if (!anyUploadActive) return;
+    const timer = setInterval(() => void refreshTracks(), 1_500);
+    return () => clearInterval(timer);
+  }, [anyUploadActive, refreshTracks]);
 
   /**
    * Hold until the session's zero point, counting down.
@@ -714,6 +735,12 @@ export function useRecording(params: Params): RecordingController {
     [uploads],
   );
 
+  /** Bytes on the wire but not yet acknowledged. For progress bars only. */
+  const uploadInFlightBytes = useMemo(
+    () => uploads.reduce((total, upload) => total + upload.inFlightBytes, 0),
+    [uploads],
+  );
+
   /**
    * One upload state for the whole participant, worst-first.
    *
@@ -752,6 +779,7 @@ export function useRecording(params: Params): RecordingController {
     busy,
     uploads,
     uploadedBytes,
+    uploadInFlightBytes,
     uploadState,
     safeToLeave,
     resumedTrackCount,

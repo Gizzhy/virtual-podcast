@@ -376,7 +376,10 @@ export function LocalRecordingPanel({
       {controller.uploadState !== 'idle' && controller.bytes > 0 ? (
         <div className="space-y-1">
           <ProgressBar
-            value={percent(controller.uploadedBytes, controller.bytes)}
+            value={percent(
+              controller.uploadedBytes + controller.uploadInFlightBytes,
+              controller.bytes,
+            )}
             tone={
               controller.uploadState === 'failed'
                 ? 'bad'
@@ -387,6 +390,9 @@ export function LocalRecordingPanel({
           />
           <p className="text-right font-mono text-[11px] text-ink-400">
             {percent(controller.uploadedBytes, controller.bytes)}% uploaded
+            {controller.uploadInFlightBytes > 0
+              ? ` · ${formatBytes(controller.uploadInFlightBytes)} sending`
+              : ''}
           </p>
         </div>
       ) : null}
@@ -495,6 +501,22 @@ export function LocalRecordingPanel({
                 track.endedAtEpoch && track.startedAtEpoch
                   ? formatDuration(track.endedAtEpoch - track.startedAtEpoch)
                   : 'still open';
+              // Prefer the running uploader's numbers over the stored record.
+              // The record is a snapshot; a background upload moves between
+              // snapshots, and reading only the snapshot is what made a
+              // perfectly healthy resume look frozen for a whole recording.
+              const live =
+                controller.uploads.find((upload) => upload.trackId === track.trackId) ?? null;
+              const uploadedBytes = live ? live.uploadedBytes : track.uploadedBytes;
+              const inFlightBytes = live?.inFlightBytes ?? 0;
+              const uploadState = live?.state ?? track.uploadState;
+              const uploadComplete = track.uploadComplete || uploadState === 'complete';
+              const uploadError = live?.error ?? track.uploadError;
+              // In flight counts towards the bar but not towards the confirmed
+              // figure: those bytes are on the wire, not yet acknowledged.
+              const barPercent = percent(uploadedBytes + inFlightBytes, track.bytes);
+              const alongsideLiveRecording =
+                uploadState === 'uploading' && controller.localState === 'recording';
               return (
                 <li key={track.trackId} className="rounded-lg border border-ink-700 bg-ink-800 p-3">
                   <p className="font-mono text-xs text-ink-200">
@@ -515,25 +537,30 @@ export function LocalRecordingPanel({
                     {track.drifts.length > 0 ? ` · ${track.drifts.length} drift(s)` : ''}
                   </p>
                   <p className="font-mono text-[11px]">
-                    <span className={uploadTone(track.uploadState)}>
-                      {track.uploadComplete
-                        ? 'in R2'
-                        : UPLOAD_LABELS[track.uploadState]}
+                    <span className={uploadTone(uploadComplete ? 'complete' : uploadState)}>
+                      {uploadComplete ? 'in R2' : UPLOAD_LABELS[uploadState]}
                     </span>{' '}
                     <span className="text-ink-400">
-                      {formatBytes(track.uploadedBytes)} / {formatBytes(track.bytes)} ·{' '}
-                      {percent(track.uploadedBytes, track.bytes)}%
+                      {formatBytes(uploadedBytes)} / {formatBytes(track.bytes)} ·{' '}
+                      {percent(uploadedBytes, track.bytes)}%
+                      {inFlightBytes > 0 ? ` · +${formatBytes(inFlightBytes)} sending` : ''}
                     </span>
                   </p>
-                  {!track.uploadComplete ? (
+                  {!uploadComplete ? (
                     <ProgressBar
-                      value={percent(track.uploadedBytes, track.bytes)}
-                      tone={track.uploadState === 'failed' ? 'bad' : 'accent'}
+                      value={barPercent}
+                      tone={uploadState === 'failed' ? 'bad' : 'accent'}
                     />
                   ) : null}
-                  {track.uploadError ? (
+                  {alongsideLiveRecording ? (
+                    <p className="mt-1 text-[11px] text-ink-400">
+                      Uploading in the background, at the same time as the live recording. Both
+                      share this machine&rsquo;s upload bandwidth, so this one may be slow.
+                    </p>
+                  ) : null}
+                  {uploadError ? (
                     <p className="mt-1 font-mono text-[11px] break-words text-red-300">
-                      {track.uploadError}
+                      {uploadError}
                     </p>
                   ) : null}
                   {track.uploadRestartRequired ? (
@@ -543,14 +570,16 @@ export function LocalRecordingPanel({
                     </p>
                   ) : null}
                   <div className="mt-2 flex flex-wrap gap-2">
-                    {!track.uploadComplete ? (
+                    {!uploadComplete ? (
                       <Button
-                        disabled={controller.busyTrackId === track.trackId}
+                        disabled={
+                          controller.busyTrackId === track.trackId || uploadState === 'uploading'
+                        }
                         onClick={() => void controller.retryUpload(track.trackId)}
                       >
-                        {controller.busyTrackId === track.trackId
+                        {controller.busyTrackId === track.trackId || uploadState === 'uploading'
                           ? 'Uploading…'
-                          : track.uploadState === 'failed'
+                          : uploadState === 'failed'
                             ? 'Retry upload'
                             : 'Finish upload'}
                       </Button>

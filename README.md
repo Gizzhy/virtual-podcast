@@ -770,8 +770,8 @@ npm test     # 91 assertions: slicing, chunk store, clock + segments
    bug fixed since the last round: the scan used to run before Firebase had
    restored the session, fail with "Not signed in", and never look again.
 9. Recording restarts as a second segment while the first is still uploading.
-   Both should progress at once; the new recorder must never block the old
-   track's resume.
+   Both progress at once; the new recorder must never block the old track's
+   resume. Section E below is how to check that properly.
 10. On `/sessions`, that person appears **once**, with a `2 segments` badge, one
     bar carrying both segments, and the gap between them named in seconds.
 
@@ -786,6 +786,40 @@ npm test     # 91 assertions: slicing, chunk store, clock + segments
 14. A guest signing in should see no sessions: they belong to the host who
     recorded them.
 
+### E. A background upload running during a live recording
+
+This is the test for the frozen-percentage report. Two uploads run at once: the
+live recording's, and the crashed segment's. Nothing in the code queues, pauses
+or deprioritizes either one — so if a bar stops moving, either the bytes really
+have stopped, or the UI is lying. The point of this section is to tell those
+two apart from the console, not from the bar.
+
+15. Get into the state from section C: one crashed segment resuming while a new
+    recording runs.
+16. Watch the console, not the percentage. Every accepted part logs
+    `[uploader] part accepted` with its `trackId`, `partNumber` and `byteOffset`.
+    **Both trackIds must appear, interleaved**, while recording continues. That
+    is the actual proof that both are progressing.
+17. Watch the bar on the resuming track. It must move *within* a part now, not
+    only in 8 MiB steps, and the row shows `+N MB sending` for the part on the
+    wire. A bar that advances smoothly and a console with no `part accepted`
+    lines for that track means bytes are leaving but no part has landed yet —
+    expected on a slow uplink, since one part is 8 MiB.
+18. The row also says it is uploading alongside the live recording, and the
+    Retry button reads "Uploading…" and is disabled while that is true, so
+    there is nothing to press and nothing to misread as stuck.
+19. Stop recording. The resuming track's percentage must **not** jump. If it
+    jumps at the moment you press stop, the UI is reading a stale snapshot
+    again — that was the original bug, and it is what this step guards.
+
+Worth knowing what "slow" means here. Capture is 8 Mbps plus audio, so a live
+recording uploads at roughly 1 MB/s, and many home uplinks in Germany and the
+UK are not much wider than that once LiveKit is also publishing. When both
+uploads compete, each gets about half, and the backfill genuinely can take
+minutes per part. That is bandwidth, not a bug — but it means the live track
+builds a backlog it only clears after stop, which is why "Safe to leave" can
+sit behind a few minutes of uploading.
+
 ### What I would like to know from your run
 
 - What offset and uncertainty did each machine report, and did they hold steady
@@ -793,6 +827,10 @@ npm test     # 91 assertions: slicing, chunk store, clock + segments
 - `offsetIntoSessionMs` for each participant: how far apart did the recorders
   actually start?
 - Did the crashed track resume with nobody pressing anything this time?
+- In section E step 16, did `part accepted` lines for **both** tracks appear
+  while recording was still running?
+- Did the resuming track's percentage stay put when you pressed stop, rather
+  than jumping?
 - Does the segment timeline on `/sessions` match what actually happened —
   particularly the length of the gap?
 - Any overlap warnings, and if so how large?

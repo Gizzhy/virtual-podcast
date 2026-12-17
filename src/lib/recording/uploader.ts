@@ -19,6 +19,15 @@ export interface UploadProgress {
   readonly uploadedBytes: number;
   readonly recordedBytes: number;
   readonly partsUploaded: number;
+  /**
+   * Bytes of the part currently on the wire, sent but not yet confirmed.
+   *
+   * Kept separate from uploadedBytes because that number is the resume point
+   * and must only ever count bytes R2 has acknowledged. This one exists so a
+   * progress bar can move during the minute or two an 8 MiB part takes on a
+   * slow uplink, instead of sitting still and looking broken.
+   */
+  readonly inFlightBytes: number;
   readonly error: string | null;
   /** True when the recorder has stopped and everything on disk is in R2. */
   readonly complete: boolean;
@@ -46,6 +55,57 @@ class UploadAbortedError extends Error {}
 
 /** A fault worth no retries: retrying cannot change the outcome. */
 class PermanentUploadError extends Error {}
+
+interface PartResponse {
+  readonly status: number;
+  readonly ok: boolean;
+  readonly etag: string | null;
+}
+
+/**
+ * PUT one part, reporting bytes as they leave the machine.
+ *
+ * XMLHttpRequest rather than fetch, for the one thing it still does better:
+ * upload progress events. fetch() in Chrome cannot report how much of a
+ * request body has been sent, so an 8 MiB part is all-or-nothing — the UI
+ * learns nothing for however long the part takes. On a home uplink shared with
+ * a live LiveKit publish that is often a minute or more per part, which is
+ * indistinguishable from a stalled upload.
+ */
+function putPartWithProgress(
+  url: string,
+  body: Blob,
+  onSent: (bytes: number) => void,
+  isAborted: () => boolean,
+): Promise<PartResponse> {
+  return new Promise<PartResponse>((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open('PUT', url, true);
+
+    request.upload.onprogress = (event) => {
+      if (isAborted()) {
+        request.abort();
+        return;
+      }
+      onSent(event.loaded);
+    };
+    request.onload = () => {
+      resolve({
+        status: request.status,
+        ok: request.status >= 200 && request.status < 300,
+        // Cross-origin, so this is null unless the bucket CORS policy exposes
+        // it. The caller turns that into an actionable message.
+        etag: request.getResponseHeader('etag'),
+      });
+    };
+    // No MIME type is set on the request: the presigned URL did not sign a
+    // Content-Type header, and sending one would invalidate the signature.
+    request.onerror = () => reject(new Error('Network error while uploading the part'));
+    request.ontimeout = () => reject(new Error('The part upload timed out'));
+    request.onabort = () => reject(new UploadAbortedError());
+    request.send(body);
+  });
+}
 
 /**
  * Uploads one track to R2 while it is still being recorded.
@@ -80,6 +140,7 @@ export class TrackUploader {
   private state: UploadState = 'idle';
   private error: string | null = null;
   private record: LocalTrackRecord | null = null;
+  private inFlight = 0;
 
   constructor(
     private readonly trackId: string,
@@ -178,6 +239,7 @@ export class TrackUploader {
       uploadedBytes: record ? uploadOffset(record) : 0,
       recordedBytes: record?.bytes ?? 0,
       partsUploaded: record?.uploadedParts.length ?? 0,
+      inFlightBytes: this.inFlight,
       error: this.error,
       complete: this.state === 'complete',
     });
@@ -348,7 +410,16 @@ export class TrackUploader {
 
       try {
         const url = await this.presignPart(record, partNumber);
-        const response = await fetch(url, { method: 'PUT', body });
+        this.inFlight = 0;
+        const response = await putPartWithProgress(
+          url,
+          body,
+          (sent) => {
+            this.inFlight = sent;
+            this.emit();
+          },
+          () => this.aborted,
+        );
 
         if (!response.ok) {
           const retryable = RETRYABLE_STATUS.has(response.status) || response.status === 403;
@@ -359,7 +430,7 @@ export class TrackUploader {
           continue;
         }
 
-        const etag = response.headers.get('etag');
+        const etag = response.etag;
         if (!etag) {
           // Almost always a CORS misconfiguration rather than a transient fault.
           throw new PermanentUploadError(
@@ -374,6 +445,7 @@ export class TrackUploader {
           bytes,
         });
         if (updated) this.record = updated;
+        this.inFlight = 0;
         console.info('[uploader] part accepted', {
           trackId: record.trackId,
           partNumber,
@@ -383,6 +455,7 @@ export class TrackUploader {
         this.emit();
         return;
       } catch (cause) {
+        this.inFlight = 0;
         if (cause instanceof UploadAbortedError) throw cause;
         if (cause instanceof PermanentUploadError) throw cause;
         if (attempt === maxPartRetries) throw cause;
