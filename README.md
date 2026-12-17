@@ -18,7 +18,7 @@ Chrome on macOS or Windows. Headphones required — see "Why headphones" below.
 |---|---|---|
 | 1 | Setup, Firebase auth, rooms, LiveKit call, browser gate, green room | **done** |
 | 2 | Local recording, synced start/stop, IndexedDB chunks, download-to-disk | **done** |
-| 3 | R2 multipart upload, crash recovery, progress, "safe to leave" | — |
+| 3 | R2 multipart upload, crash recovery, progress, "safe to leave" | **done** |
 | 4 | Clock offset, server-time stamps, countdown beep, `/sessions` | — |
 | 5 | ffmpeg render script: aligned tracks + grid video | — |
 
@@ -129,6 +129,52 @@ track documents carry a denormalized `hostUid` (and sessions a
 
 ---
 
+## Capture policy
+
+**Resolution is a ceiling, not a target.** We ask for up to 1920×1080 with
+`ideal` constraints and record whatever the camera actually hands over. Testing
+found both a Mac and a Windows webcam settling at 1280×720, which is simply what
+those cameras do; `exact` constraints would have failed the capture instead of
+fixing it. The green room shows "Ceiling" and "Recording at" side by side, the
+capture report is stored on every track, and 720p is reported as information
+rather than dressed up as a fault. Below 720p is a genuine warning.
+
+**Bitrate follows the real resolution**, because upload bandwidth is the
+scarcest resource in this design and 8 Mbps of 720p buys nothing:
+
+| Capture height | Video bitrate |
+|---|---|
+| 1080p and up | 8 Mbps |
+| 720p | 5 Mbps |
+| 480p | 2.5 Mbps |
+| below | 1.2 Mbps |
+
+**Frame rate is measured, never required.** A webcam in dim light lengthens its
+exposure and drops to 15–24 fps; constraining it would fail the capture rather
+than fix the light. `getSettings().frameRate` is sampled every second for the
+whole recording, logged every ten seconds, and stored on the track as an
+average and a minimum. Below 25 fps the person gets a warning with the actual
+remedy (more light, and turn off "low light compensation" in camera settings),
+the host sees who is affected, and the render step converts whatever arrived to
+constant 30 fps.
+
+A frame-rate dip is **not** treated as resolution drift. An earlier version
+flagged any change over 2 fps as drift, which would have reported a dim-light
+webcam as corrupted footage. Only a change in pixel dimensions counts now.
+
+**Audio ends up mono in the render step, not at capture.** Windows webcams
+commonly ignore a mono request and hand over 2 channels; a Mac honours it.
+Forcing `channelCount: {exact: 1}` would make `getUserMedia` reject outright on
+a device that cannot do mono, which is a worse failure than stereo — it would
+lock someone out of a session entirely. So we ask with `ideal`, record whatever
+arrives, raise the Opus bitrate to 160 kbps when a device insists on stereo so
+per-channel quality does not halve, store the real channel count on the track,
+and downmix with `-ac 1` in the render step, which is already re-encoding audio
+anyway. Cost: a little extra upload on stereo machines. Benefit: nobody is ever
+blocked from recording by their webcam's channel layout.
+
+---
+
 ## Why headphones
 
 The camera and mic tracks published to LiveKit are the *same* tracks
@@ -207,9 +253,10 @@ Use a normal window and an incognito window so you get two Firebase identities.
 15. You should see a mirrored preview, your device names in both pickers, and a
     moving mic meter when you speak.
 16. Check the **Capture settings** panel:
-    - Target reads `1920×1080 @ 30fps`.
-    - Actual should match on a decent webcam. If it reads lower, you get an
-      amber warning instead of a silent downgrade — that is correct.
+    - Ceiling reads `up to 1920×1080 @ 30fps`.
+    - "Recording at" shows what your camera actually gave. 1280×720 is normal
+      and reported as information, not a fault; below 720p or under 25 fps is
+      a warning with a remedy.
     - **Processing must read `AEC off · NS off · AGC off`.** If any says "on",
       stop and tell me: that means Chrome overrode the constraint on your
       hardware and the recordings would be degraded.
@@ -268,7 +315,7 @@ both machines.
 
 - Did Processing read `AEC off · NS off · AGC off` on every machine, Mac and Windows?
 - Which recorder mime type each machine selected.
-- Whether actual capture matched 1920×1080@30, and on what camera if not.
+- What each camera actually delivered, and at what frame rate.
 - Whether `Settings stable` stayed `yes` across a full 10-minute call.
 
 ---
@@ -388,3 +435,96 @@ all — a guest who was not in the room never received it.
 - Does **Eviction-proof** read `yes` on each machine?
 
 ---
+
+---
+
+## Testing Phase 3
+
+**Do the Cloudflare R2 setup first** — the R2 variables in `.env.local` are
+still empty, so uploads cannot work until they are filled in. Then:
+
+```bash
+npm run check:r2
+```
+
+That does one real multipart round trip against your bucket (create, presign,
+PUT two parts, complete, head, delete) under a `_preflight/` key and cleans up
+after itself. It verifies credentials, path-style addressing and presigning.
+It cannot verify CORS — Node ignores CORS, browsers do not — so a missing
+`ExposeHeaders: ["ETag"]` only shows up in step 6 below.
+
+### A. Uploading while recording
+
+1. Host and a guest enter the studio; host starts recording.
+2. Within a few seconds each machine's console logs `[uploader] upload open`
+   with the object key, which should read
+   `sessions/<sessionId>/<your-name>-<trackId>.mkv`.
+3. After roughly 15 seconds the first part lands:
+   `[uploader] part accepted { partNumber: 1, bytes: ~8MB, chunks: "0-6" }`.
+   Parts are 8 MiB because S3 and R2 reject multipart parts under 5 MiB except
+   the last, so chunks are coalesced until there are enough.
+4. Watch the host's **Per person** list: each row gets a progress bar, a
+   percentage and `uploading`. Your own row is under "Your local recording".
+5. Firestore: `sessions/<id>/tracks/<trackId>` exists with `r2Key`, `uploadId`,
+   the **actual** `width`/`height`/`frameRate`, and `partsUploaded` /
+   `bytesUploaded` climbing.
+6. **If a part fails with "R2 did not expose an ETag header"**, the bucket CORS
+   policy is missing `ExposeHeaders: ["ETag"]`. Multipart from a browser is
+   impossible without it. Fix it in the bucket settings and reload.
+
+### B. Stop and "Safe to leave"
+
+7. Host stops. Each machine flushes a final short part (the only one allowed
+   under 5 MiB) and calls complete: `[uploader] complete` with the key.
+8. The Firestore track flips to `state: "complete"` with `bytesUploaded`,
+   `measuredFrameRate`, `minFrameRate` and `resolutionDrifts`.
+9. A green **Safe to leave** panel appears — and only then. Before it appears,
+   an amber "Still uploading — do not close this tab" banner sits above the
+   grid.
+10. In the R2 dashboard, `sessions/<sessionId>/` holds one object per person,
+    each roughly matching the byte total shown in that person's panel.
+11. Download one from R2 and run `npm run verify -- <file>`. It must PASS, with
+    a stable resolution — this proves the reassembled multipart object is
+    byte-identical in structure to the local file.
+12. Try to close the tab while an upload is still running: Chrome shows its
+    "Leave site?" confirmation. Clicking **Leave** in the studio while
+    uploading gives an explicit confirm, because people read "Leave" as "done".
+
+### C. Crash recovery
+
+This is the one worth being thorough about.
+
+13. Start recording. After ~60 seconds (long enough for at least one part),
+    kill the tab hard — Chrome Task Manager → End process. Do not stop first.
+14. Reopen the room and enter the studio. On load, with nobody pressing
+    anything:
+    - the console logs `[uploads] resuming` with the track and its pending bytes;
+    - a blue "Resuming an earlier upload" panel appears;
+    - remaining parts upload and the track completes.
+15. Check that it resumed rather than restarted: the part numbers in the
+    console continue from where they stopped, they do not begin again at 1.
+    The resume point comes from the part records in IndexedDB, each of which
+    stores the chunk range it covers.
+16. Confirm the finished object in R2 is the full length, and
+    `npm run verify` PASSes on it.
+17. Repeat with the network instead of the tab: turn Wi-Fi off mid-recording
+    for ~30 seconds. Parts fail and retry with backoff (visible in the console),
+    recording continues untouched throughout, and the backlog drains when the
+    network returns.
+
+### D. Discarding
+
+18. Record briefly, stop, then click **Discard** on the track. The multipart
+    upload is aborted server-side so R2 stops holding the parts, and the local
+    chunks are deleted. Anything abandoned without that call is swept by the
+    bucket lifecycle rule after 7 days.
+
+### What I would like to know from your run
+
+- Did `npm run check:r2` pass, and did the browser ever report the ETag error?
+- Upload throughput: did uploads keep pace with recording, or was there a
+  backlog at stop, and how long did it take to drain?
+- Did the hard-kill resume continue from the right part number?
+- Bitrates: at 720p you should see ~5 Mbps, so roughly 40 MB per minute per
+  person. Does that match the byte totals?
+- Any R2 Class A operation surprises in the Cloudflare dashboard?

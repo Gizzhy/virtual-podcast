@@ -1,6 +1,7 @@
 'use client';
 
-import type { ParticipantRecordingState } from '@/lib/livekit/signals';
+import type { ParticipantRecordingState, UploadState } from '@/lib/livekit/signals';
+import { QUALITY_FLOOR } from '@/lib/capture-config';
 import type { RecordingController } from '@/hooks/use-recording';
 import { formatBytes, formatClock, formatDuration } from './format';
 import { Button, Notice, Panel, StatRow } from './ui';
@@ -13,6 +14,45 @@ const STATE_LABELS: Record<ParticipantRecordingState, string> = {
   ready: 'ready',
   error: 'error',
 };
+
+const UPLOAD_LABELS: Record<UploadState, string> = {
+  idle: 'not started',
+  uploading: 'uploading',
+  complete: 'in R2',
+  failed: 'failed',
+};
+
+function uploadTone(state: UploadState): string {
+  switch (state) {
+    case 'complete':
+      return 'text-emerald-300';
+    case 'failed':
+      return 'text-red-300';
+    case 'uploading':
+      return 'text-accent';
+    default:
+      return 'text-ink-400';
+  }
+}
+
+function percent(uploaded: number, total: number): number {
+  if (total <= 0) return 0;
+  return Math.min(100, Math.round((uploaded / total) * 100));
+}
+
+/** Thin progress bar, used per person and for the local track. */
+function ProgressBar({ value, tone }: { value: number; tone: 'accent' | 'ok' | 'bad' }) {
+  const colour =
+    tone === 'ok' ? 'bg-emerald-400' : tone === 'bad' ? 'bg-rec' : 'bg-accent';
+  return (
+    <div className="h-1.5 w-full overflow-hidden rounded-full bg-ink-800">
+      <div
+        className={`h-full rounded-full transition-[width] duration-300 ${colour}`}
+        style={{ width: `${value}%` }}
+      />
+    </div>
+  );
+}
 
 function stateTone(state: ParticipantRecordingState): string {
   switch (state) {
@@ -89,16 +129,40 @@ export function HostRecordingControls({
             }
           />
           {controller.peers.map((peer) => (
-            <StatRow
-              key={peer.identity}
-              label={peer.displayName}
-              value={
-                <span className={stateTone(peer.state)}>
-                  {STATE_LABELS[peer.state]} · {peer.chunks} chunks · {formatBytes(peer.bytes)}
-                  {peer.drifts > 0 ? ` · ${peer.drifts} drift(s)` : ''}
-                </span>
-              }
-            />
+            <div key={peer.identity} className="space-y-1 py-1">
+              <StatRow
+                label={peer.displayName}
+                value={
+                  <span className={stateTone(peer.state)}>
+                    {STATE_LABELS[peer.state]} · {peer.chunks} chunks · {formatBytes(peer.bytes)}
+                    {peer.drifts > 0 ? ` · ${peer.drifts} drift(s)` : ''}
+                    {peer.frameRate !== null ? (
+                      <span className={peer.lowFrameRate ? 'text-amber-300' : undefined}>
+                        {' '}
+                        · {peer.frameRate} fps
+                      </span>
+                    ) : null}
+                  </span>
+                }
+              />
+              <ProgressBar
+                value={percent(peer.uploadedBytes, peer.bytes)}
+                tone={
+                  peer.uploadState === 'failed'
+                    ? 'bad'
+                    : peer.uploadState === 'complete'
+                      ? 'ok'
+                      : 'accent'
+                }
+              />
+              <p className="text-right font-mono text-[11px] text-ink-400">
+                <span className={uploadTone(peer.uploadState)}>
+                  {UPLOAD_LABELS[peer.uploadState]}
+                </span>{' '}
+                {formatBytes(peer.uploadedBytes)} / {formatBytes(peer.bytes)} ·{' '}
+                {percent(peer.uploadedBytes, peer.bytes)}%
+              </p>
+            </div>
           ))}
           {controller.peers.length === 0 ? (
             <p className="text-xs text-ink-400">
@@ -114,6 +178,32 @@ export function HostRecordingControls({
           <p>
             {notReady.map((peer) => peer.displayName).join(', ')} —{' '}
             {notReady.length === 1 ? 'has' : 'have'} not confirmed a running recorder.
+          </p>
+        </Notice>
+      ) : null}
+
+      {controller.peers.some((peer) => peer.lowFrameRate) ? (
+        <Notice tone="warn" title="Someone's camera is dropping frames">
+          <p>
+            {controller.peers
+              .filter((peer) => peer.lowFrameRate)
+              .map((peer) => `${peer.displayName} (${peer.frameRate ?? '?'} fps)`)
+              .join(', ')}
+            . Below {QUALITY_FLOOR.minFrameRate} fps usually means a dim room: the camera is
+            lengthening its exposure, which also adds motion blur. Ask them to add light.
+          </p>
+        </Notice>
+      ) : null}
+
+      {controller.peers.some((peer) => peer.uploadState === 'failed') ? (
+        <Notice tone="error" title="An upload has failed">
+          <p>
+            {controller.peers
+              .filter((peer) => peer.uploadState === 'failed')
+              .map((peer) => peer.displayName)
+              .join(', ')}
+            . Their chunks are still on their own machine, so nothing is lost yet — ask them to
+            keep the tab open and reload it to resume.
           </p>
         </Notice>
       ) : null}
@@ -139,6 +229,24 @@ export function LocalRecordingPanel({ controller }: { controller: RecordingContr
     <Panel className="space-y-4">
       <h2 className="text-sm font-semibold text-white">Your local recording</h2>
 
+      {controller.safeToLeave && controller.bytes > 0 ? (
+        <Notice tone="ok" title="Safe to leave">
+          <p>
+            Everything you recorded has been accepted by R2. You can close this tab.
+          </p>
+        </Notice>
+      ) : null}
+
+      {controller.resumedTrackCount > 0 ? (
+        <Notice tone="info" title="Resuming an earlier upload">
+          <p>
+            Found {controller.resumedTrackCount} recording
+            {controller.resumedTrackCount === 1 ? '' : 's'} on this machine that had not finished
+            uploading, and picked up where it left off. Keep this tab open until it reaches 100%.
+          </p>
+        </Notice>
+      ) : null}
+
       <div className="space-y-1">
         <StatRow
           label="State"
@@ -150,6 +258,26 @@ export function LocalRecordingPanel({ controller }: { controller: RecordingContr
         />
         <StatRow label="Chunks written" value={`${controller.chunks}`} />
         <StatRow label="Size on disk" value={formatBytes(controller.bytes)} />
+        <StatRow
+          label="Uploaded"
+          value={
+            <span className={uploadTone(controller.uploadState)}>
+              {formatBytes(controller.uploadedBytes)} · {UPLOAD_LABELS[controller.uploadState]}
+            </span>
+          }
+        />
+        <StatRow
+          label="Frame rate"
+          value={
+            controller.frameRate ? (
+              <span className={controller.frameRate.low ? 'text-amber-300' : undefined}>
+                {controller.frameRate.average} fps avg · {controller.frameRate.min} min
+              </span>
+            ) : (
+              '—'
+            )
+          }
+        />
         <StatRow
           label="Storage"
           value={
@@ -163,6 +291,48 @@ export function LocalRecordingPanel({ controller }: { controller: RecordingContr
           value={controller.persistentStorage ? 'yes' : 'no (best effort)'}
         />
       </div>
+
+      {controller.uploadState !== 'idle' && controller.bytes > 0 ? (
+        <div className="space-y-1">
+          <ProgressBar
+            value={percent(controller.uploadedBytes, controller.bytes)}
+            tone={
+              controller.uploadState === 'failed'
+                ? 'bad'
+                : controller.uploadState === 'complete'
+                  ? 'ok'
+                  : 'accent'
+            }
+          />
+          <p className="text-right font-mono text-[11px] text-ink-400">
+            {percent(controller.uploadedBytes, controller.bytes)}% uploaded
+          </p>
+        </div>
+      ) : null}
+
+      {controller.frameRate?.low ? (
+        <Notice tone="warn" title="Your camera is dropping frames">
+          <p>
+            Delivering {controller.frameRate.average} fps on average, below{' '}
+            {QUALITY_FLOOR.minFrameRate}. Webcams lengthen their exposure in dim light, which costs
+            frame rate and adds motion blur.
+          </p>
+          <p className="text-xs opacity-80">
+            Add light or face a window or lamp, and turn off any &ldquo;low light
+            compensation&rdquo; or auto-exposure option in your camera settings. The recording is
+            still valid — it is converted to constant 30 fps when rendered.
+          </p>
+        </Notice>
+      ) : null}
+
+      {controller.uploadState === 'failed' ? (
+        <Notice tone="error" title="Upload failed">
+          <p>
+            Your recording is still complete on this machine. Reload the page and it will resume
+            automatically; do not clear your browser data.
+          </p>
+        </Notice>
+      ) : null}
 
       {!controller.persistentStorage ? (
         <Notice tone="warn" title="Storage is not marked persistent">
@@ -227,7 +397,20 @@ export function LocalRecordingPanel({ controller }: { controller: RecordingContr
                     {track.firstFrameAtEpoch
                       ? ` · first frame +${track.firstFrameAtEpoch - track.startedAtEpoch}ms`
                       : ''}
+                    {track.measuredFrameRate !== null
+                      ? ` · ${track.measuredFrameRate} fps avg`
+                      : ''}
                     {track.drifts.length > 0 ? ` · ${track.drifts.length} drift(s)` : ''}
+                  </p>
+                  <p className="font-mono text-[11px]">
+                    <span className={uploadTone(track.uploadState)}>
+                      {track.uploadComplete
+                        ? 'in R2'
+                        : UPLOAD_LABELS[track.uploadState]}
+                    </span>{' '}
+                    <span className="text-ink-400">
+                      {formatBytes(track.uploadedBytes)} / {formatBytes(track.bytes)}
+                    </span>
                   </p>
                   <div className="mt-2 flex gap-2">
                     <Button variant="secondary" onClick={() => void controller.downloadTrack(track.trackId)}>

@@ -1,6 +1,12 @@
-import { CAPTURE } from '@/lib/capture-config';
+import { CAPTURE, QUALITY_FLOOR } from '@/lib/capture-config';
 import { selectRecordingMime, type SelectedMime } from '@/lib/mime';
-import { VideoSettingsWatcher, type CaptureStream, type SettingsDrift } from '@/lib/media/capture';
+import {
+  recordingBitratesFor,
+  VideoSettingsWatcher,
+  type CaptureStream,
+  type FrameRateStats,
+  type SettingsDrift,
+} from '@/lib/media/capture';
 import { appendChunk, putTrack, updateTrack, type LocalTrackRecord } from './chunk-store';
 import type { ParticipantRecordingState } from '@/lib/livekit/signals';
 
@@ -18,6 +24,7 @@ export interface RecorderEvents {
   readonly onState: (state: ParticipantRecordingState) => void;
   readonly onProgress: (progress: { chunks: number; bytes: number }) => void;
   readonly onDrift: (drift: SettingsDrift) => void;
+  readonly onFrameRate: (stats: FrameRateStats) => void;
   readonly onError: (message: string) => void;
 }
 
@@ -53,6 +60,7 @@ export class TrackRecorder {
   private nextIndex = 0;
   private bytes = 0;
   private drifts: SettingsDrift[] = [];
+  private frameRate: FrameRateStats | null = null;
   private state: ParticipantRecordingState = 'idle';
   private stopResolve: (() => void) | null = null;
 
@@ -74,8 +82,18 @@ export class TrackRecorder {
     return this.state;
   }
 
-  get progress(): { chunks: number; bytes: number; drifts: number } {
-    return { chunks: this.nextIndex, bytes: this.bytes, drifts: this.drifts.length };
+  get progress(): {
+    chunks: number;
+    bytes: number;
+    drifts: number;
+    frameRate: FrameRateStats | null;
+  } {
+    return {
+      chunks: this.nextIndex,
+      bytes: this.bytes,
+      drifts: this.drifts.length,
+      frameRate: this.frameRate,
+    };
   }
 
   private setState(state: ParticipantRecordingState): void {
@@ -92,10 +110,13 @@ export class TrackRecorder {
     // LiveKit does to their stream object can reach the recorder.
     const stream = new MediaStream([this.capture.videoTrack, this.capture.audioTrack]);
 
+    // Bitrates come from what the camera and microphone actually produced, not
+    // from the configured ceiling: 8 Mbps on a 720p capture is wasted upload.
+    const bitrates = recordingBitratesFor(this.capture.report);
     const recorder = new MediaRecorder(stream, {
       mimeType: this.mime.mimeType,
-      videoBitsPerSecond: CAPTURE.recorder.videoBitsPerSecond,
-      audioBitsPerSecond: CAPTURE.recorder.audioBitsPerSecond,
+      videoBitsPerSecond: bitrates.video,
+      audioBitsPerSecond: bitrates.audio,
     });
     this.recorder = recorder;
 
@@ -120,8 +141,17 @@ export class TrackRecorder {
       bytes: 0,
       state: 'recording',
       drifts: [],
+      measuredFrameRate: null,
+      minFrameRate: null,
       error: null,
       exported: false,
+      r2Key: null,
+      uploadId: null,
+      uploadedParts: [],
+      uploadedBytes: 0,
+      uploadState: 'idle',
+      uploadError: null,
+      uploadComplete: false,
     };
     await putTrack(record);
 
@@ -139,11 +169,19 @@ export class TrackRecorder {
       this.stopResolve = null;
     };
 
-    this.watcher = new VideoSettingsWatcher(this.capture.videoTrack, (drift) => {
-      this.drifts = [...this.drifts, drift];
-      void updateTrack(this.identity.trackId, { drifts: this.drifts });
-      this.events.onDrift(drift);
-    });
+    this.watcher = new VideoSettingsWatcher(
+      this.capture.videoTrack,
+      (drift) => {
+        this.drifts = [...this.drifts, drift];
+        void updateTrack(this.identity.trackId, { drifts: this.drifts });
+        this.events.onDrift(drift);
+      },
+      1_000,
+      (stats) => {
+        this.frameRate = stats;
+        this.events.onFrameRate(stats);
+      },
+    );
     this.watcher.start();
 
     this.observeFirstFrame();
@@ -158,7 +196,9 @@ export class TrackRecorder {
       codecs: this.mime.codecs,
       resolution: `${this.capture.report.width}x${this.capture.report.height}`,
       frameRate: this.capture.report.frameRate,
-      videoBitsPerSecond: CAPTURE.recorder.videoBitsPerSecond,
+      audioChannels: this.capture.report.audioChannelCount,
+      videoBitsPerSecond: bitrates.video,
+      audioBitsPerSecond: bitrates.audio,
       timesliceMs: CAPTURE.recorder.timesliceMs,
     });
 
@@ -264,11 +304,14 @@ export class TrackRecorder {
 
     const endedAtEpoch = Date.now();
     const finalState: ParticipantRecordingState = this.state === 'error' ? 'error' : 'ready';
+    const measured = this.watcher?.frameRateStats ?? this.frameRate;
     const updated = await updateTrack(this.identity.trackId, {
       endedAtEpoch,
       chunkCount: this.nextIndex,
       bytes: this.bytes,
       drifts: this.drifts,
+      measuredFrameRate: measured?.average ?? null,
+      minFrameRate: measured?.min ?? null,
       state: finalState,
     });
 
@@ -277,6 +320,9 @@ export class TrackRecorder {
       chunks: this.nextIndex,
       bytes: this.bytes,
       drifts: this.drifts.length,
+      measuredFrameRate: measured?.average ?? null,
+      minFrameRate: measured?.min ?? null,
+      belowFloor: measured ? measured.average < QUALITY_FLOOR.minFrameRate : null,
       durationMs: endedAtEpoch - (updated?.startedAtEpoch ?? endedAtEpoch),
     });
 

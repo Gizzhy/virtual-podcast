@@ -1,4 +1,10 @@
-import { buildMediaConstraints, CAPTURE, QUALITY_TOLERANCE } from '@/lib/capture-config';
+import {
+  audioBitrateForChannels,
+  buildMediaConstraints,
+  CAPTURE,
+  QUALITY_FLOOR,
+  videoBitrateForHeight,
+} from '@/lib/capture-config';
 import { checkCapabilities } from '@/lib/capability';
 import { selectRecordingMime } from '@/lib/mime';
 import type { CaptureReport } from '@/types';
@@ -111,30 +117,97 @@ export function buildCaptureReport(
     autoGainControl: audio.autoGainControl ?? null,
     recordingMimeType: selectRecordingMime()?.mimeType ?? null,
     browser: capability.brand.label,
-    meetsTarget:
-      height >= QUALITY_TOLERANCE.minHeight && frameRate >= QUALITY_TOLERANCE.minFrameRate,
+    meetsTarget: height >= QUALITY_FLOOR.minHeight && frameRate >= QUALITY_FLOOR.minFrameRate,
   };
 }
 
-export function describeCaptureShortfall(report: CaptureReport): string[] {
-  const notes: string[] = [];
+/** The bitrates this capture will actually be recorded at. */
+export function recordingBitratesFor(report: CaptureReport): {
+  video: number;
+  audio: number;
+} {
+  return {
+    video: videoBitrateForHeight(report.height),
+    audio: audioBitrateForChannels(report.audioChannelCount),
+  };
+}
+
+export type CaptureNoteTone = 'info' | 'warn';
+
+export interface CaptureNote {
+  readonly tone: CaptureNoteTone;
+  readonly text: string;
+  /** What the person can do about it, when there is something. */
+  readonly remedy?: string;
+}
+
+/**
+ * What is worth telling the person about their capture.
+ *
+ * The distinction between `info` and `warn` is the point of this function.
+ * Capturing 720p on a camera whose maximum is 720p is not a fault and must not
+ * be dressed up as one — it is information. Echo cancellation still being on,
+ * or a camera delivering 15 fps, is a real problem with a real remedy.
+ */
+export function describeCaptureNotes(report: CaptureReport): CaptureNote[] {
+  const notes: CaptureNote[] = [];
   const { video, audio } = CAPTURE;
-  if (report.height < video.height || report.width < video.width) {
+
+  if (report.height > 0 && report.height < video.maxHeight) {
     notes.push(
-      `Capturing ${report.width}×${report.height} instead of ${video.width}×${video.height}.`,
+      report.height >= QUALITY_FLOOR.minHeight
+        ? {
+            tone: 'info',
+            text: `Your camera is giving ${report.width}×${report.height}, below the ${video.maxWidth}×${video.maxHeight} ceiling. That is normal for many webcams and perfectly usable.`,
+          }
+        : {
+            tone: 'warn',
+            text: `Your camera is only giving ${report.width}×${report.height}, below the ${QUALITY_FLOOR.minHeight}p floor.`,
+            remedy:
+              'Close other apps using the camera, or pick a different camera in the list above.',
+          },
     );
   }
-  if (report.frameRate > 0 && report.frameRate < video.frameRate - 1) {
-    notes.push(`Capturing ${report.frameRate} fps instead of ${video.frameRate} fps.`);
+
+  if (report.frameRate > 0 && report.frameRate < QUALITY_FLOOR.minFrameRate) {
+    notes.push({
+      tone: 'warn',
+      text: `Your camera is delivering ${report.frameRate} fps, not ${video.frameRate}.`,
+      remedy:
+        'Webcams lengthen their exposure in dim light, which costs frame rate and adds motion blur. Add light, face a window or lamp, and turn off any "low light compensation" or "auto exposure" option in your camera settings.',
+    });
   }
+
+  if (report.audioChannelCount !== null && report.audioChannelCount > 1) {
+    notes.push({
+      tone: 'info',
+      text: `Your microphone is handing us ${report.audioChannelCount} channels instead of mono.`,
+      remedy:
+        'Nothing to do: it is recorded as-is at a higher bitrate and downmixed to mono when the tracks are rendered.',
+    });
+  }
+
   if (report.audioSampleRate !== null && report.audioSampleRate !== audio.sampleRate) {
-    notes.push(`Microphone is running at ${report.audioSampleRate} Hz, not ${audio.sampleRate} Hz.`);
+    notes.push({
+      tone: 'warn',
+      text: `Microphone is running at ${report.audioSampleRate} Hz, not ${audio.sampleRate} Hz.`,
+    });
   }
+
   if (report.echoCancellation) {
-    notes.push('Echo cancellation is still on, which will degrade your recorded audio.');
+    notes.push({
+      tone: 'warn',
+      text: 'Echo cancellation is still on, which will degrade your recorded audio.',
+      remedy: 'Pick a different microphone, or check your OS sound settings for a processing option.',
+    });
   }
-  if (report.noiseSuppression) notes.push('Noise suppression is still on.');
-  if (report.autoGainControl) notes.push('Automatic gain control is still on.');
+  if (report.noiseSuppression) {
+    notes.push({ tone: 'warn', text: 'Noise suppression is still on.' });
+  }
+  if (report.autoGainControl) {
+    notes.push({ tone: 'warn', text: 'Automatic gain control is still on.' });
+  }
+
   return notes;
 }
 
@@ -160,28 +233,72 @@ function snapshot(track: MediaStreamTrack): VideoSettingsSnapshot {
   };
 }
 
+export interface FrameRateStats {
+  /** Most recent reading from getSettings(). */
+  readonly current: number;
+  readonly min: number;
+  readonly max: number;
+  readonly average: number;
+  readonly samples: number;
+  /** True when the sustained average is below the floor. */
+  readonly low: boolean;
+}
+
+const EMPTY_FRAME_RATE_STATS: FrameRateStats = {
+  current: 0,
+  min: 0,
+  max: 0,
+  average: 0,
+  samples: 0,
+  low: false,
+};
+
 /**
- * Watches a video track's live settings and reports any change.
+ * Watches a video track's live settings.
  *
- * This exists because of the one failure mode that would silently ruin a whole
- * session: something (LiveKit degradation logic, an OS-level camera
- * reconfiguration, another tab grabbing the device) calls applyConstraints on
- * the shared source mid-recording. MediaRecorder does not restart on a
- * resolution change — it writes a stream whose dimensions change partway
- * through, which ffmpeg then mangles. We cannot always prevent it, so we
- * detect it, surface it, and record it against the track metadata.
+ * Two different things are measured here, and keeping them apart matters:
+ *
+ * 1. **Resolution drift.** A width or height change mid-stream is the one
+ *    failure that silently ruins a deliverable: MediaRecorder does not restart
+ *    on a resolution change, it writes a file whose dimensions change partway
+ *    through, which ffmpeg then mangles. Something calling applyConstraints on
+ *    the shared source — LiveKit, another tab, the OS — causes it. We cannot
+ *    always prevent it, so we detect it and mark the footage suspect.
+ *
+ * 2. **Frame rate.** A webcam dropping from 30 to 15 fps in dim light is
+ *    normal camera behaviour, not corruption: the file stays perfectly valid
+ *    and the render step converts it to constant 30 fps. It is worth telling
+ *    the person about, because light fixes it, but it must never raise the
+ *    same alarm as resolution drift.
+ *
+ * An earlier version treated a frame-rate change of more than 2 fps as drift,
+ * which would have reported a dim-light webcam as corrupted footage.
  */
 export class VideoSettingsWatcher {
   private timer: ReturnType<typeof setInterval> | null = null;
-  private readonly history: VideoSettingsSnapshot[] = [];
   private readonly drifts: SettingsDrift[] = [];
+  private last: VideoSettingsSnapshot;
+  private frameRateSum = 0;
+  private frameRateSamples = 0;
+  private frameRateMin = Number.POSITIVE_INFINITY;
+  private frameRateMax = 0;
+  private currentFrameRate = 0;
+  private logCountdown: number;
 
   constructor(
     private readonly track: MediaStreamTrack,
     private readonly onDrift: (drift: SettingsDrift) => void,
     private readonly intervalMs = 1_000,
+    private readonly onFrameRate?: (stats: FrameRateStats) => void,
   ) {
-    this.history.push(snapshot(track));
+    this.last = snapshot(track);
+    this.currentFrameRate = this.last.frameRate;
+    this.logCountdown = this.logEvery;
+  }
+
+  /** How many samples between console logs of the live frame rate. */
+  private get logEvery(): number {
+    return Math.max(1, Math.round(10_000 / this.intervalMs));
   }
 
   start(): void {
@@ -197,14 +314,7 @@ export class VideoSettingsWatcher {
   }
 
   get baseline(): VideoSettingsSnapshot {
-    const first = this.history[0];
-    if (!first) throw new Error('VideoSettingsWatcher has no baseline');
-    return first;
-  }
-
-  get latest(): VideoSettingsSnapshot {
-    const last = this.history[this.history.length - 1];
-    return last ?? this.baseline;
+    return this.last;
   }
 
   get observedDrifts(): readonly SettingsDrift[] {
@@ -215,29 +325,58 @@ export class VideoSettingsWatcher {
     return this.drifts.length === 0;
   }
 
+  get frameRateStats(): FrameRateStats {
+    if (this.frameRateSamples === 0) return EMPTY_FRAME_RATE_STATS;
+    const average = this.frameRateSum / this.frameRateSamples;
+    return {
+      current: this.currentFrameRate,
+      min: this.frameRateMin === Number.POSITIVE_INFINITY ? 0 : this.frameRateMin,
+      max: this.frameRateMax,
+      average: Math.round(average * 10) / 10,
+      samples: this.frameRateSamples,
+      low: average < QUALITY_FLOOR.minFrameRate,
+    };
+  }
+
   private sample(): void {
     const next = snapshot(this.track);
-    const previous = this.latest;
-    if (
-      next.width !== previous.width ||
-      next.height !== previous.height ||
-      Math.abs(next.frameRate - previous.frameRate) > 2
-    ) {
-      const drift: SettingsDrift = { from: previous, to: next };
+
+    if (next.frameRate > 0) {
+      this.currentFrameRate = next.frameRate;
+      this.frameRateSum += next.frameRate;
+      this.frameRateSamples += 1;
+      if (next.frameRate < this.frameRateMin) this.frameRateMin = next.frameRate;
+      if (next.frameRate > this.frameRateMax) this.frameRateMax = next.frameRate;
+
+      this.logCountdown -= 1;
+      if (this.logCountdown <= 0) {
+        this.logCountdown = this.logEvery;
+        const stats = this.frameRateStats;
+        console.info(
+          '[capture] frame rate',
+          `current ${stats.current} fps · avg ${stats.average} · min ${stats.min} · max ${stats.max}` +
+            (stats.low ? ' · BELOW FLOOR' : ''),
+        );
+      }
+      this.onFrameRate?.(this.frameRateStats);
+    }
+
+    // Only a change in pixel dimensions counts as drift.
+    if (next.width !== this.last.width || next.height !== this.last.height) {
+      const drift: SettingsDrift = { from: this.last, to: next };
       this.drifts.push(drift);
-      this.history.push(next);
       console.warn(
-        '[capture] video track settings changed mid-stream',
-        `${previous.width}x${previous.height}@${previous.frameRate}`,
+        '[capture] video track RESOLUTION changed mid-stream',
+        `${this.last.width}x${this.last.height}`,
         '->',
-        `${next.width}x${next.height}@${next.frameRate}`,
+        `${next.width}x${next.height}`,
       );
+      this.last = next;
       this.onDrift(drift);
       return;
     }
-    // Keep the history bounded; only transitions matter.
-    if (this.history.length === 1) this.history.push(next);
-    else this.history[this.history.length - 1] = next;
+
+    this.last = next;
   }
 }
 

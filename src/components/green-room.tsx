@@ -1,8 +1,13 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
-import { CAPTURE } from '@/lib/capture-config';
-import { describeCaptureShortfall, type CaptureError, type CaptureStream } from '@/lib/media/capture';
+import { CAPTURE, QUALITY_FLOOR } from '@/lib/capture-config';
+import {
+  describeCaptureNotes,
+  recordingBitratesFor,
+  type CaptureError,
+  type CaptureStream,
+} from '@/lib/media/capture';
 import type { DeviceList } from '@/lib/media/capture';
 import { MicMeter } from './mic-meter';
 import { Button, Field, Notice, Panel, Select, Spinner, StatRow, TextInput } from './ui';
@@ -62,7 +67,10 @@ export function GreenRoom(props: GreenRoomProps) {
     };
   }, [capture]);
 
-  const shortfall = capture ? describeCaptureShortfall(capture.report) : [];
+  const notes = capture ? describeCaptureNotes(capture.report) : [];
+  const warnings = notes.filter((note) => note.tone === 'warn');
+  const infos = notes.filter((note) => note.tone === 'info');
+  const bitrates = capture ? recordingBitratesFor(capture.report) : null;
   const nameOk = displayName.trim().length >= 2;
   const canJoin = Boolean(capture) && nameOk && headphonesConfirmed && !joining;
 
@@ -111,17 +119,29 @@ export function GreenRoom(props: GreenRoomProps) {
             </Notice>
           ) : null}
 
-          {shortfall.length > 0 ? (
-            <Notice tone="warn" title="Not quite the target capture settings">
-              <ul className="list-disc space-y-1 pl-5">
-                {shortfall.map((note) => (
-                  <li key={note}>{note}</li>
+          {warnings.length > 0 ? (
+            <Notice tone="warn" title="Worth fixing before you record">
+              <ul className="space-y-2">
+                {warnings.map((note) => (
+                  <li key={note.text}>
+                    <p>{note.text}</p>
+                    {note.remedy ? <p className="text-xs opacity-80">{note.remedy}</p> : null}
+                  </li>
                 ))}
               </ul>
-              <p className="pt-1 text-xs">
-                You can still record. The render script handles mixed resolutions, but the grid will
-                upscale your track.
-              </p>
+            </Notice>
+          ) : null}
+
+          {infos.length > 0 ? (
+            <Notice tone="info" title="For your information">
+              <ul className="space-y-2">
+                {infos.map((note) => (
+                  <li key={note.text}>
+                    <p>{note.text}</p>
+                    {note.remedy ? <p className="text-xs opacity-80">{note.remedy}</p> : null}
+                  </li>
+                ))}
+              </ul>
             </Notice>
           ) : null}
         </div>
@@ -197,15 +217,26 @@ export function GreenRoom(props: GreenRoomProps) {
           <Panel className="space-y-1">
             <h2 className="mb-2 text-sm font-semibold text-white">Capture settings</h2>
             <StatRow
-              label="Target"
-              value={`${CAPTURE.video.width}×${CAPTURE.video.height} @ ${CAPTURE.video.frameRate}fps`}
+              label="Ceiling"
+              value={`up to ${CAPTURE.video.maxWidth}×${CAPTURE.video.maxHeight} @ ${CAPTURE.video.frameRate}fps`}
             />
             <StatRow
-              label="Actual"
+              label="Recording at"
               value={
-                capture
-                  ? `${capture.report.width}×${capture.report.height} @ ${capture.report.frameRate}fps`
-                  : '—'
+                capture ? (
+                  <span
+                    className={
+                      capture.report.frameRate > 0 &&
+                      capture.report.frameRate < QUALITY_FLOOR.minFrameRate
+                        ? 'text-amber-300'
+                        : undefined
+                    }
+                  >
+                    {capture.report.width}×{capture.report.height} @ {capture.report.frameRate}fps
+                  </span>
+                ) : (
+                  '—'
+                )
               }
             />
             <StatRow
@@ -231,9 +262,13 @@ export function GreenRoom(props: GreenRoomProps) {
             <StatRow label="Recorder" value={capture?.report.recordingMimeType ?? '—'} />
             <StatRow
               label="Bitrate"
-              value={`${Math.round(CAPTURE.recorder.videoBitsPerSecond / 1_000_000)} Mbps video · ${Math.round(
-                CAPTURE.recorder.audioBitsPerSecond / 1000,
-              )} kbps audio`}
+              value={
+                bitrates
+                  ? `${(bitrates.video / 1_000_000).toFixed(1)} Mbps video · ${Math.round(
+                      bitrates.audio / 1000,
+                    )} kbps audio`
+                  : '—'
+              }
             />
             <StatRow label="Browser" value={capture?.report.browser ?? '—'} />
           </Panel>

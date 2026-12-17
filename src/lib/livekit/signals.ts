@@ -5,6 +5,9 @@ export const SIGNAL_TOPIC = 'studio-rec';
 
 const PROTOCOL_VERSION = 1;
 
+/** Where a single participant's upload currently stands. */
+export type UploadState = 'idle' | 'uploading' | 'complete' | 'failed';
+
 /** Where a single participant's local recording currently stands. */
 export type ParticipantRecordingState =
   | 'idle'
@@ -39,9 +42,17 @@ export interface TrackStatusSignal extends SignalBase {
   readonly displayName: string;
   readonly state: ParticipantRecordingState;
   readonly chunks: number;
+  /** Bytes captured to local storage. */
   readonly bytes: number;
-  /** Mid-recording video settings changes seen by this participant. */
+  /** Mid-recording resolution changes seen by this participant. */
   readonly drifts: number;
+  /** Average frame rate their camera is actually delivering. */
+  readonly frameRate: number | null;
+  /** True when that average is below the floor, i.e. probably a dim room. */
+  readonly lowFrameRate: boolean;
+  /** Bytes confirmed accepted by R2. */
+  readonly uploadedBytes: number;
+  readonly uploadState: UploadState;
   readonly error: string | null;
 }
 
@@ -59,6 +70,10 @@ export type StudioSignal = RecStartSignal | RecStopSignal | TrackStatusSignal;
 export async function sendSignal(room: Room, signal: StudioSignal): Promise<void> {
   const payload = new TextEncoder().encode(JSON.stringify(signal));
   await room.localParticipant.publishData(payload, { reliable: true, topic: SIGNAL_TOPIC });
+}
+
+function isUploadState(value: unknown): value is UploadState {
+  return value === 'idle' || value === 'uploading' || value === 'complete' || value === 'failed';
 }
 
 function isRecordingState(value: unknown): value is ParticipantRecordingState {
@@ -121,6 +136,12 @@ export function decodeSignal(payload: Uint8Array): StudioSignal | null {
         chunks: typeof record.chunks === 'number' ? record.chunks : 0,
         bytes: typeof record.bytes === 'number' ? record.bytes : 0,
         drifts: typeof record.drifts === 'number' ? record.drifts : 0,
+        // Fields added after the first release default rather than reject, so a
+        // participant on an older tab still reports usefully.
+        frameRate: typeof record.frameRate === 'number' ? record.frameRate : null,
+        lowFrameRate: record.lowFrameRate === true,
+        uploadedBytes: typeof record.uploadedBytes === 'number' ? record.uploadedBytes : 0,
+        uploadState: isUploadState(record.uploadState) ? record.uploadState : 'idle',
         error: typeof record.error === 'string' ? record.error : null,
       };
     default:

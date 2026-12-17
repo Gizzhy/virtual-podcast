@@ -13,19 +13,40 @@
  *   clean track for the recording. We chose the clean recording, which makes
  *   headphones a hard requirement (enforced in the green room).
  *
- * - We ask for 1080p30 with `ideal`, not `exact`. `exact` makes getUserMedia
- *   reject outright on webcams that cannot hit it, which is a worse experience
- *   than capturing 720p and telling the user. The green room reads back
- *   track.getSettings() and warns when we did not get what we asked for.
+ * - Video capture is "up to 1080p30", not "1080p30". Testing found both a Mac
+ *   and a Windows webcam settling at 1280x720, which is simply what those
+ *   cameras do. `exact` constraints would have made getUserMedia reject
+ *   outright instead, so we ask with `ideal`, record whatever the camera
+ *   actually hands us, and report it plainly. The capture report is the
+ *   authority for what was recorded — never this file's targets.
  *
- * - LiveKit publishes a bitrate-capped 720p simulcast ladder, never 1080p.
- *   The 1080p stream exists only to feed MediaRecorder.
+ * - Video bitrate follows the real resolution. Spending 8 Mbps on 720p wastes
+ *   upload bandwidth and disk for no visible gain, and the upload budget is
+ *   the scarcest resource in this whole design.
+ *
+ * - Frame rate is requested, never required. A webcam in dim light drops to
+ *   15-24 fps because its exposure time grows; constraining it would fail the
+ *   capture rather than fix the light. We measure it continuously instead and
+ *   tell the person, and the render step converts whatever we got to constant
+ *   30 fps.
+ *
+ * - LiveKit publishes a bitrate-capped 360p simulcast ladder, never the
+ *   capture resolution. The full-quality stream exists only to feed
+ *   MediaRecorder.
  */
 
 export interface VideoCaptureSpec {
-  readonly width: number;
-  readonly height: number;
+  /** Ceiling, not a requirement: we take whatever the camera gives up to this. */
+  readonly maxWidth: number;
+  readonly maxHeight: number;
+  /** Requested frame rate. Also the ceiling, so we never exceed 30. */
   readonly frameRate: number;
+}
+
+/** Video bitrate by capture height, highest tier first. */
+export interface BitrateTier {
+  readonly minHeight: number;
+  readonly bitsPerSecond: number;
 }
 
 export interface AudioCaptureSpec {
@@ -37,10 +58,19 @@ export interface AudioCaptureSpec {
 }
 
 export interface RecorderSpec {
-  /** Target video bitrate handed to MediaRecorder. */
-  readonly videoBitsPerSecond: number;
-  /** Target audio bitrate handed to MediaRecorder. */
+  /**
+   * Video bitrate tiers, matched against the actual capture height. The
+   * recorder reads the capture report, not the target, so a 720p camera gets
+   * a 720p bitrate.
+   */
+  readonly videoBitrateTiers: readonly BitrateTier[];
+  /** Audio bitrate for a mono track. */
   readonly audioBitsPerSecond: number;
+  /**
+   * Audio bitrate when the device insists on stereo, so per-channel quality
+   * does not halve. Windows webcams commonly ignore a mono request.
+   */
+  readonly audioBitsPerSecondStereo: number;
   /** MediaRecorder timeslice: how often we get a chunk. */
   readonly timesliceMs: number;
   /**
@@ -98,8 +128,8 @@ export interface CaptureConfig {
 
 export const CAPTURE: CaptureConfig = {
   video: {
-    width: 1920,
-    height: 1080,
+    maxWidth: 1920,
+    maxHeight: 1080,
     frameRate: 30,
   },
   audio: {
@@ -110,8 +140,14 @@ export const CAPTURE: CaptureConfig = {
     autoGainControl: false,
   },
   recorder: {
-    videoBitsPerSecond: 8_000_000,
+    videoBitrateTiers: [
+      { minHeight: 1080, bitsPerSecond: 8_000_000 },
+      { minHeight: 720, bitsPerSecond: 5_000_000 },
+      { minHeight: 480, bitsPerSecond: 2_500_000 },
+      { minHeight: 0, bitsPerSecond: 1_200_000 },
+    ],
     audioBitsPerSecond: 128_000,
+    audioBitsPerSecondStereo: 160_000,
     timesliceMs: 2_000,
     mimeCandidates: [
       'video/x-matroska;codecs=avc1,opus',
@@ -148,8 +184,8 @@ export function buildMediaConstraints(
   return {
     video: {
       ...(videoDeviceId ? { deviceId: { exact: videoDeviceId } } : {}),
-      width: { ideal: video.width },
-      height: { ideal: video.height },
+      width: { ideal: video.maxWidth, max: video.maxWidth },
+      height: { ideal: video.maxHeight, max: video.maxHeight },
       frameRate: { ideal: video.frameRate, max: video.frameRate },
       resizeMode: 'none',
     } as MediaTrackConstraints,
@@ -164,8 +200,39 @@ export function buildMediaConstraints(
   };
 }
 
-/** How far below target we tolerate before warning the user. */
-export const QUALITY_TOLERANCE = {
+/**
+ * Below these, we tell the person something is wrong rather than quietly
+ * recording it.
+ *
+ * 720p is the floor because it is what every camera we have tested manages and
+ * what the grid render assumes. 25 fps is the floor because below it a webcam
+ * is lengthening its exposure to cope with dim light, which also means motion
+ * blur — and that is fixable by the person, with more light.
+ */
+export const QUALITY_FLOOR = {
   minHeight: 720,
-  minFrameRate: 24,
+  minFrameRate: 25,
 } as const;
+
+/**
+ * Video bitrate for a given capture height.
+ *
+ * Tiers rather than a bits-per-pixel formula: a formula would hand a 15 fps
+ * camera a lower bitrate exactly when each frame needs more bits, and the
+ * tiers are easier to reason about when someone asks why a file is the size
+ * it is.
+ */
+export function videoBitrateForHeight(height: number): number {
+  for (const tier of CAPTURE.recorder.videoBitrateTiers) {
+    if (height >= tier.minHeight) return tier.bitsPerSecond;
+  }
+  // The last tier has minHeight 0, so this is unreachable in practice.
+  return CAPTURE.recorder.videoBitrateTiers[CAPTURE.recorder.videoBitrateTiers.length - 1]
+    ?.bitsPerSecond ?? 1_200_000;
+}
+
+export function audioBitrateForChannels(channelCount: number | null): number {
+  return (channelCount ?? 1) > 1
+    ? CAPTURE.recorder.audioBitsPerSecondStereo
+    : CAPTURE.recorder.audioBitsPerSecond;
+}

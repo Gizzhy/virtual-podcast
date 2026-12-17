@@ -93,7 +93,9 @@ export function Studio(props: StudioProps) {
         warning={
           recording.drifts.length > 0
             ? 'Your camera changed resolution during this recording.'
-            : null
+            : recording.frameRate?.low
+              ? `Your camera is delivering ${recording.frameRate.average} fps. Add light if you can.`
+              : null
         }
       />
       <div className="mx-auto max-w-6xl px-6 py-8">
@@ -112,6 +114,20 @@ export function Studio(props: StudioProps) {
             </Button>
           </div>
         </header>
+
+        {!recording.safeToLeave &&
+        recording.uploadState === 'uploading' &&
+        recording.localState !== 'recording' ? (
+          <div className="mb-4">
+            <Notice tone="warn" title="Still uploading — do not close this tab">
+              <p>
+                Your recording is complete on this machine but has not finished reaching R2. The
+                panel on the right shows progress, and &ldquo;Safe to leave&rdquo; appears when it
+                is done.
+              </p>
+            </Notice>
+          </div>
+        ) : null}
 
         {drifts.length > 0 ? (
           <div className="mb-4">

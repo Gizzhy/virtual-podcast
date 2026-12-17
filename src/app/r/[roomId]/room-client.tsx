@@ -199,10 +199,18 @@ export function RoomClient({ roomId }: { roomId: string }) {
         'You are still recording. Leaving stops your recording. Continue?',
       );
       if (!confirmed) return;
+    } else if (!recording.safeToLeave && recording.uploadState === 'uploading') {
+      // Leaving the studio keeps the page open, so the upload continues — but
+      // people read "Leave" as "done", so say it out loud.
+      const confirmed = window.confirm(
+        'Your recording is still uploading. It will keep uploading as long as this tab stays ' +
+          'open, but closing the tab now would leave it unfinished. Leave the studio anyway?',
+      );
+      if (!confirmed) return;
     }
     await studio.disconnect();
     setStage('green');
-  }, [studio, recording.localState]);
+  }, [studio, recording.localState, recording.safeToLeave, recording.uploadState]);
 
   // Presence heartbeat, so the host's participant list does not go stale.
   useEffect(() => {

@@ -1,6 +1,6 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { SettingsDrift } from '@/lib/media/capture';
-import type { ParticipantRecordingState } from '@/lib/livekit/signals';
+import type { ParticipantRecordingState, UploadState } from '@/lib/livekit/signals';
 
 const DB_NAME = 'studio-recordings';
 const DB_VERSION = 1;
@@ -39,11 +39,41 @@ export interface LocalTrackRecord {
   readonly chunkCount: number;
   readonly bytes: number;
   readonly state: ParticipantRecordingState;
-  /** Mid-recording capture changes. A non-empty list means suspect footage. */
+  /** Mid-recording resolution changes. A non-empty list means suspect footage. */
   readonly drifts: readonly SettingsDrift[];
+  /** Average frame rate actually delivered, measured once per second. */
+  readonly measuredFrameRate: number | null;
+  /** Worst single reading, which is what dim light shows up as. */
+  readonly minFrameRate: number | null;
   readonly error: string | null;
-  /** True once the user has saved it to disk (Phase 2) or uploaded it (Phase 3). */
+  /** True once the user has saved it to disk by hand. */
   readonly exported: boolean;
+
+  // ─── Upload bookkeeping ───────────────────────────────────────────────────
+  /** R2 object key, assigned by the server. Null until the upload is opened. */
+  readonly r2Key: string | null;
+  readonly uploadId: string | null;
+  /**
+   * Parts R2 has accepted, in order. This is the crash-recovery record: it
+   * says which chunk ranges are already safely uploaded, so a reloaded tab
+   * resumes at the right byte rather than starting again.
+   */
+  readonly uploadedParts: readonly UploadedPart[];
+  readonly uploadedBytes: number;
+  readonly uploadState: UploadState;
+  readonly uploadError: string | null;
+  /** True once CompleteMultipartUpload has succeeded. */
+  readonly uploadComplete: boolean;
+}
+
+export interface UploadedPart {
+  /** S3 part number, 1-based and contiguous. */
+  readonly partNumber: number;
+  /** ETag exactly as R2 returned it, quotes included. */
+  readonly etag: string;
+  readonly firstChunkIndex: number;
+  readonly lastChunkIndex: number;
+  readonly bytes: number;
 }
 
 export interface StoredChunk {
@@ -187,6 +217,83 @@ export async function appendChunk(chunk: StoredChunk): Promise<void> {
   await transaction.done;
 }
 
+/**
+ * The chunks not yet covered by an uploaded part, in order.
+ *
+ * Returns the blobs, because this is what the uploader assembles into the next
+ * part. Reading is bounded by maxBytes so a long backlog does not pull an
+ * entire session into memory at once.
+ */
+export async function readPendingChunks(
+  trackId: string,
+  afterChunkIndex: number,
+  maxBytes: number,
+): Promise<{ blobs: Blob[]; bytes: number; firstIndex: number; lastIndex: number }> {
+  const database = await db();
+  const all = await database.getAllFromIndex('chunks', 'by-track', trackId);
+  const pending = all
+    .filter((chunk) => chunk.index > afterChunkIndex)
+    .sort((a, b) => a.index - b.index);
+
+  const blobs: Blob[] = [];
+  let bytes = 0;
+  let firstIndex = -1;
+  let lastIndex = -1;
+
+  for (const chunk of pending) {
+    // Stop before exceeding the budget, but always take at least one chunk so
+    // an oversized chunk can still make progress.
+    if (bytes >= maxBytes && blobs.length > 0) break;
+    if (firstIndex === -1) firstIndex = chunk.index;
+    lastIndex = chunk.index;
+    blobs.push(chunk.blob);
+    bytes += chunk.bytes;
+  }
+
+  return { blobs, bytes, firstIndex, lastIndex };
+}
+
+/** Record an accepted part and advance the upload watermark atomically. */
+export async function recordUploadedPart(
+  trackId: string,
+  part: UploadedPart,
+): Promise<LocalTrackRecord | null> {
+  const database = await db();
+  const transaction = database.transaction('tracks', 'readwrite');
+  const existing = await transaction.store.get(trackId);
+  if (!existing) {
+    await transaction.done;
+    return null;
+  }
+
+  // Replacing by part number keeps this idempotent: a part that was PUT
+  // successfully but whose bookkeeping did not land before a crash gets
+  // re-uploaded under the same number, and the later write simply wins.
+  const others = existing.uploadedParts.filter((entry) => entry.partNumber !== part.partNumber);
+  const uploadedParts = [...others, part].sort((a, b) => a.partNumber - b.partNumber);
+  const uploadedBytes = uploadedParts.reduce((total, entry) => total + entry.bytes, 0);
+
+  const next: LocalTrackRecord = {
+    ...existing,
+    uploadedParts,
+    uploadedBytes,
+    uploadState: 'uploading',
+    uploadError: null,
+  };
+  await transaction.store.put(next);
+  await transaction.done;
+  return next;
+}
+
+/** Highest chunk index already covered by an uploaded part, or -1. */
+export function uploadWatermark(record: LocalTrackRecord): number {
+  let watermark = -1;
+  for (const part of record.uploadedParts) {
+    if (part.lastChunkIndex > watermark) watermark = part.lastChunkIndex;
+  }
+  return watermark;
+}
+
 export async function chunkCount(trackId: string): Promise<number> {
   return (await db()).countFromIndex('chunks', 'by-track', trackId);
 }
@@ -252,13 +359,34 @@ export async function deleteTrack(trackId: string): Promise<void> {
   await transaction.done;
 }
 
-/** Tracks left behind by a crash or reload: never exported, not currently live. */
+/** Tracks worth showing in the UI: anything with chunks that is not fully dealt with. */
 export async function findRecoverableTracks(
   excludeTrackId?: string,
 ): Promise<LocalTrackRecord[]> {
   const all = await listTracks();
   return all.filter(
     (track) =>
-      track.trackId !== excludeTrackId && !track.exported && track.chunkCount > 0,
+      track.trackId !== excludeTrackId &&
+      track.chunkCount > 0 &&
+      !(track.exported && track.uploadComplete),
   );
+}
+
+/**
+ * Tracks with an unfinished upload, oldest first.
+ *
+ * This is the crash-recovery scan: anything here has chunks on disk that R2
+ * has not accepted yet, whether because the tab died mid-session or because
+ * the upload was still draining when it was closed.
+ */
+export async function findPendingUploads(): Promise<LocalTrackRecord[]> {
+  const all = await listTracks();
+  return all
+    .filter((track) => track.chunkCount > 0 && !track.uploadComplete && track.uploadState !== 'failed')
+    .sort((a, b) => a.startedAtEpoch - b.startedAtEpoch);
+}
+
+/** Bytes still waiting to be uploaded for a track. */
+export function pendingBytes(record: LocalTrackRecord): number {
+  return Math.max(0, record.bytes - record.uploadedBytes);
 }

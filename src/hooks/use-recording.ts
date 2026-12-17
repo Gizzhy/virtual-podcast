@@ -7,12 +7,20 @@ import { authedFetch } from '@/lib/auth';
 import { firestore } from '@/lib/firebase/client';
 import { paths } from '@/lib/firebase/schema';
 import { generateTrackId, slugify } from '@/lib/ids';
-import { onSignal, sendSignal, type ParticipantRecordingState } from '@/lib/livekit/signals';
-import type { CaptureStream, SettingsDrift } from '@/lib/media/capture';
+import {
+  onSignal,
+  sendSignal,
+  type ParticipantRecordingState,
+  type UploadState,
+} from '@/lib/livekit/signals';
+import type { CaptureStream, FrameRateStats, SettingsDrift } from '@/lib/media/capture';
 import { TrackRecorder } from '@/lib/recording/recorder';
+import { UploadManager } from '@/lib/recording/upload-manager';
+import type { UploadProgress } from '@/lib/recording/uploader';
 import {
   assembleTrack,
   deleteTrack,
+  getTrack,
   findRecoverableTracks,
   requestPersistentStorage,
   storageEstimate,
@@ -31,6 +39,10 @@ export interface PeerStatus {
   readonly chunks: number;
   readonly bytes: number;
   readonly drifts: number;
+  readonly frameRate: number | null;
+  readonly lowFrameRate: boolean;
+  readonly uploadedBytes: number;
+  readonly uploadState: UploadState;
   readonly error: string | null;
   readonly updatedAt: number;
 }
@@ -43,8 +55,16 @@ export interface RecordingController {
   readonly chunks: number;
   readonly bytes: number;
   readonly drifts: readonly SettingsDrift[];
+  readonly frameRate: FrameRateStats | null;
   readonly error: string | null;
   readonly busy: boolean;
+  /** Upload progress for this participant's current and recovered tracks. */
+  readonly uploads: readonly UploadProgress[];
+  readonly uploadedBytes: number;
+  readonly uploadState: UploadState;
+  /** True when nothing is recording and every byte on disk is in R2. */
+  readonly safeToLeave: boolean;
+  readonly resumedTrackCount: number;
   /** Status reported by everyone else over the data channel. */
   readonly peers: readonly PeerStatus[];
   readonly completedTracks: readonly LocalTrackRecord[];
@@ -91,6 +111,9 @@ export function useRecording(params: Params): RecordingController {
   const [localState, setLocalState] = useState<ParticipantRecordingState>('idle');
   const [progress, setProgress] = useState({ chunks: 0, bytes: 0 });
   const [drifts, setDrifts] = useState<readonly SettingsDrift[]>([]);
+  const [frameRate, setFrameRate] = useState<FrameRateStats | null>(null);
+  const [uploads, setUploads] = useState<readonly UploadProgress[]>([]);
+  const [resumedTrackCount, setResumedTrackCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [peerMap, setPeerMap] = useState<Record<string, PeerStatus>>({});
@@ -99,6 +122,10 @@ export function useRecording(params: Params): RecordingController {
   const [persistentStorage, setPersistentStorage] = useState(false);
 
   const recorderRef = useRef<TrackRecorder | null>(null);
+  const uploadsRef = useRef<UploadManager | null>(null);
+  if (uploadsRef.current === null && typeof window !== 'undefined') {
+    uploadsRef.current = new UploadManager(setUploads);
+  }
   const trackIdRef = useRef<string | null>(null);
   const busyRef = useRef(false);
   const localStateRef = useRef<ParticipantRecordingState>('idle');
@@ -122,6 +149,11 @@ export function useRecording(params: Params): RecordingController {
     void (async () => {
       setPersistentStorage(await requestPersistentStorage());
       await refreshTracks();
+      // Crash recovery: anything with chunks R2 has not accepted resumes here,
+      // with nobody pressing anything.
+      const resumed = (await uploadsRef.current?.resumePending()) ?? [];
+      setResumedTrackCount(resumed.length);
+      if (resumed.length > 0) await refreshTracks();
     })();
   }, [refreshTracks]);
 
@@ -166,14 +198,24 @@ export function useRecording(params: Params): RecordingController {
           },
           {
             onState: setLocalState,
-            onProgress: setProgress,
+            onProgress: (next) => {
+              setProgress(next);
+              // Chunks are on disk; let the uploader drain them.
+              uploadsRef.current?.notify(trackId);
+            },
             onDrift: (drift) => setDrifts((previous) => [...previous, drift]),
+            onFrameRate: setFrameRate,
             onError: setError,
           },
         );
         recorderRef.current = recorder;
         await recorder.start();
         setLocalStartedAtEpoch(Date.now());
+
+        // Start uploading immediately: waiting until stop would leave the whole
+        // session's bytes to push at the end, which is exactly the wait this
+        // design exists to avoid.
+        await uploadsRef.current?.begin(trackId);
       } catch (cause) {
         console.error('[recording] could not start', cause);
         recorderRef.current?.dispose();
@@ -195,10 +237,17 @@ export function useRecording(params: Params): RecordingController {
 
     busyRef.current = true;
     setBusy(true);
+    const stoppingTrackId = trackIdRef.current;
     try {
       const record = await recorder.stop();
       recorderRef.current = null;
       trackIdRef.current = null;
+
+      // Flush the tail (which may be under the 5 MiB part floor) and complete
+      // the multipart upload. Only then is the track genuinely safe.
+      if (stoppingTrackId) {
+        await uploadsRef.current?.finish(stoppingTrackId);
+      }
       setLocalStartedAtEpoch(null);
       if (record) setCompletedTracks((previous) => [record, ...previous.filter((t) => t.trackId !== record.trackId)]);
       await refreshTracks();
@@ -234,6 +283,10 @@ export function useRecording(params: Params): RecordingController {
               chunks: signal.chunks,
               bytes: signal.bytes,
               drifts: signal.drifts,
+              frameRate: signal.frameRate,
+              lowFrameRate: signal.lowFrameRate,
+              uploadedBytes: signal.uploadedBytes,
+              uploadState: signal.uploadState,
               error: signal.error,
               updatedAt: Date.now(),
             },
@@ -286,7 +339,13 @@ export function useRecording(params: Params): RecordingController {
       const activeSessionId = sessionIdRef.current;
       const trackId = trackIdRef.current;
       if (!activeSessionId || !trackId) return;
-      const snapshot = recorderRef.current?.progress ?? { chunks: 0, bytes: 0, drifts: 0 };
+      const snapshot = recorderRef.current?.progress ?? {
+        chunks: 0,
+        bytes: 0,
+        drifts: 0,
+        frameRate: null,
+      };
+      const upload = uploadsRef.current?.progressFor(trackId);
       void sendSignal(room, {
         v: 1,
         type: 'track-status',
@@ -298,6 +357,10 @@ export function useRecording(params: Params): RecordingController {
         chunks: snapshot.chunks,
         bytes: snapshot.bytes,
         drifts: snapshot.drifts,
+        frameRate: snapshot.frameRate?.average ?? null,
+        lowFrameRate: snapshot.frameRate?.low ?? false,
+        uploadedBytes: upload?.uploadedBytes ?? 0,
+        uploadState: upload?.state ?? 'idle',
         error: null,
       }).catch((cause: unknown) => console.warn('[recording] status broadcast failed', cause));
     };
@@ -398,6 +461,20 @@ export function useRecording(params: Params): RecordingController {
 
   const discardTrack = useCallback(
     async (trackId: string) => {
+      const record = await getTrack(trackId);
+      uploadsRef.current?.abort(trackId);
+      // Release the parts R2 is holding, or they bill until the lifecycle rule
+      // sweeps them a week later.
+      if (record?.uploadId && !record.uploadComplete) {
+        await authedFetch('/api/upload/abort', {
+          method: 'POST',
+          body: JSON.stringify({
+            sessionId: record.sessionId,
+            trackId,
+            reason: 'Discarded by the participant',
+          }),
+        }).catch((cause: unknown) => console.warn('[recording] abort failed', cause));
+      }
       await deleteTrack(trackId);
       await refreshTracks();
     },
@@ -409,14 +486,17 @@ export function useRecording(params: Params): RecordingController {
   useEffect(() => {
     const handler = (event: BeforeUnloadEvent) => {
       const recording = localStateRef.current === 'recording' || recorderRef.current !== null;
-      const unsaved = completedTracks.some((track) => !track.exported);
-      if (!recording && !unsaved) return;
+      const uploadPending = uploads.some(
+        (upload) => upload.state === 'uploading' || upload.state === 'failed',
+      );
+      const notInR2 = completedTracks.some((track) => !track.uploadComplete);
+      if (!recording && !uploadPending && !notInR2) return;
       event.preventDefault();
       event.returnValue = '';
     };
     window.addEventListener('beforeunload', handler);
     return () => window.removeEventListener('beforeunload', handler);
-  }, [completedTracks]);
+  }, [completedTracks, uploads]);
 
   // Stop the recorder if the component goes away, so the final chunk is not lost.
   useEffect(() => {
@@ -432,6 +512,35 @@ export function useRecording(params: Params): RecordingController {
     [peerMap],
   );
 
+  const uploadedBytes = useMemo(
+    () => uploads.reduce((total, upload) => total + upload.uploadedBytes, 0),
+    [uploads],
+  );
+
+  /**
+   * One upload state for the whole participant, worst-first.
+   *
+   * A failure anywhere matters more than progress elsewhere, and "uploading"
+   * matters more than "complete", because the point of this value is to answer
+   * "is it safe to close the tab".
+   */
+  const uploadState: UploadState = useMemo(() => {
+    if (uploads.some((upload) => upload.state === 'failed')) return 'failed';
+    if (uploads.some((upload) => upload.state === 'uploading')) return 'uploading';
+    if (uploads.length > 0 && uploads.every((upload) => upload.state === 'complete')) {
+      return 'complete';
+    }
+    return 'idle';
+  }, [uploads]);
+
+  const safeToLeave = useMemo(() => {
+    const recording = localState === 'recording' || localState === 'starting';
+    if (recording || busy) return false;
+    if (uploadState === 'uploading' || uploadState === 'failed') return false;
+    // Any track still holding bytes R2 has not accepted keeps the door shut.
+    return !completedTracks.some((track) => !track.uploadComplete);
+  }, [localState, busy, uploadState, completedTracks]);
+
   return {
     sessionId,
     startedAtServer,
@@ -440,8 +549,14 @@ export function useRecording(params: Params): RecordingController {
     chunks: progress.chunks,
     bytes: progress.bytes,
     drifts,
+    frameRate,
     error,
     busy,
+    uploads,
+    uploadedBytes,
+    uploadState,
+    safeToLeave,
+    resumedTrackCount,
     peers,
     completedTracks,
     storage,
