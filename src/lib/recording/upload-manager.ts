@@ -21,6 +21,16 @@ import { TrackUploader, type UploadProgress } from './uploader';
 export class UploadManager {
   private readonly uploaders = new Map<string, TrackUploader>();
   private readonly progress = new Map<string, UploadProgress>();
+  /**
+   * The track being recorded right now, if any.
+   *
+   * Set synchronously when a recording starts — before the track record
+   * exists on disk — so the recovery scan can never adopt it. Adopting it
+   * would be quietly disastrous: resumePending calls finish() on everything it
+   * picks up, which would complete the multipart upload of a recording still
+   * being written, and every chunk after that point would have nowhere to go.
+   */
+  private activeTrackId: string | null = null;
 
   constructor(private readonly onChange: (progress: readonly UploadProgress[]) => void) {}
 
@@ -41,8 +51,19 @@ export class UploadManager {
     return uploader;
   }
 
+  /**
+   * Claim a track as the live recording, before it has been written to disk.
+   *
+   * Separate from begin() because the recorder needs the claim to land before
+   * its first chunk, while begin() can only run once the record exists.
+   */
+  setActive(trackId: string | null): void {
+    this.activeTrackId = trackId;
+  }
+
   /** Begin uploading a track that is recording now. */
   async begin(trackId: string): Promise<void> {
+    this.activeTrackId = trackId;
     await this.uploaderFor(trackId).start();
   }
 
@@ -53,6 +74,7 @@ export class UploadManager {
 
   /** The recorder stopped: flush the tail and complete the multipart upload. */
   async finish(trackId: string): Promise<void> {
+    if (this.activeTrackId === trackId) this.activeTrackId = null;
     const uploader = this.uploaders.get(trackId);
     if (!uploader) return;
     await uploader.finish();
@@ -77,6 +99,7 @@ export class UploadManager {
   }
 
   abort(trackId: string): void {
+    if (this.activeTrackId === trackId) this.activeTrackId = null;
     this.uploaders.get(trackId)?.abort();
     this.uploaders.delete(trackId);
     this.progress.delete(trackId);
@@ -93,9 +116,12 @@ export class UploadManager {
    * Each resumed track is finished immediately: its recorder is long gone, so
    * whatever is on disk is the whole track and the tail part can be short.
    */
-  async resumePending(excludeTrackId?: string): Promise<LocalTrackRecord[]> {
+  async resumePending(): Promise<LocalTrackRecord[]> {
+    // The live track is excluded here, after the scan, rather than by the
+    // caller before it: a recording can start while the scan is in flight, and
+    // the claim is what makes that race safe.
     const pending = (await findPendingUploads()).filter(
-      (track) => track.trackId !== excludeTrackId,
+      (track) => track.trackId !== this.activeTrackId,
     );
     if (pending.length === 0) return [];
 

@@ -46,7 +46,14 @@ export async function signOutCurrentUser(): Promise<void> {
 }
 
 export async function currentIdToken(): Promise<string> {
-  const user = firebaseAuth().currentUser;
+  const auth = firebaseAuth();
+  // On a cold load the SDK restores the signed-in session asynchronously, and
+  // currentUser is null until it does. Anything that fires on mount would
+  // otherwise throw "Not signed in" against a perfectly valid session — which
+  // is how crash recovery broke: the resume scan ran before auth was restored,
+  // the upload was marked failed, and nothing re-ran the scan.
+  await auth.authStateReady();
+  const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
   return user.getIdToken();
 }

@@ -160,17 +160,68 @@ export function useRecording(params: Params): RecordingController {
     setStorage(estimate);
   }, []);
 
+  // Local bookkeeping, which needs no identity and no network.
   useEffect(() => {
     void (async () => {
       setPersistentStorage(await requestPersistentStorage());
       await refreshTracks();
-      // Crash recovery: anything with chunks R2 has not accepted resumes here,
-      // with nobody pressing anything.
-      const resumed = (await uploadsRef.current?.resumePending()) ?? [];
-      setResumedTrackCount(resumed.length);
-      if (resumed.length > 0) await refreshTracks();
     })();
   }, [refreshTracks]);
+
+  /**
+   * Crash recovery: anything with chunks R2 has not accepted resumes here,
+   * with nobody pressing anything.
+   *
+   * Gated on having an identity, and that gate is the whole point. Every
+   * upload route authorizes against a Firebase ID token, and on a cold load
+   * the SDK restores the session asynchronously — this hook mounts with an
+   * empty uid while auth is still 'loading'. Running the scan then failed with
+   * "Not signed in", marked the crashed track failed, and left it there,
+   * because nothing re-ran the scan. Which is exactly the one case it exists
+   * for: the track from a tab that died is the track most in need of resuming.
+   *
+   * Keyed by uid rather than a plain once-flag, so an identity arriving late
+   * — or changing — triggers the attempt it was waiting for.
+   */
+  const resumedForUidRef = useRef<string | null>(null);
+  const resumePending = useCallback(
+    async (reason: string) => {
+      const manager = uploadsRef.current;
+      if (!manager) return;
+      try {
+        const resumed = await manager.resumePending();
+        if (resumed.length > 0) {
+          console.info(`[recording] resuming ${resumed.length} upload(s) (${reason})`);
+          setResumedTrackCount(resumed.length);
+          await refreshTracks();
+        }
+      } catch (cause) {
+        console.warn('[recording] resume scan failed', cause);
+      }
+    },
+    [refreshTracks],
+  );
+
+  useEffect(() => {
+    if (!participantUid) return;
+    if (resumedForUidRef.current === participantUid) return;
+    resumedForUidRef.current = participantUid;
+    void resumePending('page load');
+  }, [participantUid, resumePending]);
+
+  /**
+   * Try again when the network comes back.
+   *
+   * A track that exhausted its retries while the Wi-Fi was down would
+   * otherwise sit failed until someone pressed a button, and the moment it can
+   * succeed is precisely the moment the browser tells us it is online again.
+   */
+  useEffect(() => {
+    if (!participantUid) return;
+    const onOnline = () => void resumePending('network returned');
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [participantUid, resumePending]);
 
   const ensureRecording = useCallback(
     async (nextSessionId: string, nextStartedAtServer: number | null) => {
@@ -191,6 +242,10 @@ export function useRecording(params: Params): RecordingController {
 
       const trackId = generateTrackId();
       trackIdRef.current = trackId;
+      // Claim it before the recorder writes anything: a recovery scan already
+      // in flight must not adopt the recording that is about to start.
+      uploadsRef.current?.setActive(trackId);
+
 
       try {
         // Bookkeeping, not a gate: the security rules already let any room
