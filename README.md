@@ -590,22 +590,41 @@ filter graph, not the encoder, becomes the bottleneck.
 
 ### `--labels`
 
-Names are drawn with `drawtext` onto the finished composite, never onto a tile,
-so a rounded corner cannot clip the text.
+Names are drawn **in Node**, as small transparent PNGs, and composited by
+ffmpeg with `overlay` — a filter every build has.
 
-**This needs an ffmpeg built with freetype, and not every build has one.** The
-ffmpeg on this machine does not:
+The first version used ffmpeg's `drawtext`, which needs a freetype-enabled
+build. The ffmpeg on this machine is not one, and that turns out not to be an
+unusual way for an ffmpeg to arrive: an optional nicety could take the whole
+render down on a laptop that had rendered fine the week before. Drawing them
+here removes the dependency entirely.
 
-```
---labels needs ffmpeg's drawtext filter, and this build does not have it
-(it was compiled without freetype).
-Fix it with:  brew install ffmpeg
-```
+Bundling the font — **Inter SemiBold**, SIL OFL 1.1, in
+[`assets/fonts/`](assets/fonts/) — has a second benefit beyond not needing
+freetype: a name is laid out identically on every machine, instead of resolving
+to whatever the local fontconfig thought `sans` meant that day. Override it
+with `--label-font /path/to/Font.ttf` if you want a different one.
 
-The check runs **before anything is downloaded** and stops the run. Unlike a
-missing hardware encoder, which just means a slower render, a name silently
-missing from a video you are about to publish is a different kind of problem.
-Fonts are looked for in the usual macOS places, or `--label-font`.
+Three details that are not obvious:
+
+- **One overlay per label, not one full-frame composite.** `overlay` only
+  touches the rectangle it is given, so a dozen 200×50 pills cost a fraction of
+  one 1920×1080 alpha composite per frame.
+- **Height comes from the font's metrics, not the string's.** Measuring the
+  string looks more precise and is wrong: "Alex" has no descender and "Greg"
+  does, so every tile would get a label of a different height sitting at a
+  different distance from the bottom of the frame.
+- **Long names are truncated by measured width**, not character count.
+  "Wilhelmina" and "lillian" have the same number of letters and nothing like
+  the same width.
+
+Labels sit bottom-left of each tile and are clamped to it, so an over-long name
+can never run across a neighbour's face. Sizes are fractions of the frame
+height, so they stay readable if you ever render at 4K.
+
+`--labels-engine drawtext` keeps the old path for builds that do have freetype.
+It still checks **before anything is downloaded** and stops the run rather than
+silently dropping the names.
 
 ### What is not here
 
@@ -659,12 +678,21 @@ and only measuring the result catches it. Needs ffmpeg on your PATH.
 `npm test` runs every offline suite: **295 assertions**, no network and no
 ffmpeg. `npm run test:all` adds the ffmpeg one.
 
+`npm run test:render` also draws real label PNGs, because a label that measures
+correctly and comes out blank would pass every arithmetic assertion and ship a
+video with no names on it.
+
 For Phase 6 the end-to-end test goes further than checking that ffmpeg did not
 error. It measures the enhanced track's loudness against the −16 LUFS target,
 re-measures every gap to prove the audio chain moved nothing, and **samples
 individual pixels** of the framed grid: the frame edge and the area outside a
 tile's rounded corner must be the background colour, and the middle of a tile
 must not be.
+
+Labels get the same treatment: the band where the name should be is scanned in
+the finished video **and in the same render without labels**, because a bright
+pixel only proves a label arrived if the picture underneath was not already
+bright there. On the last run that read `0 unlabelled -> 255 labelled`.
 
 ---
 
@@ -1384,13 +1412,29 @@ getting you to a short file you can actually listen to.
 
 ### E. Labels
 
-15. `npm run render -- <sessionId> --sample 30s --background '#101014' --labels`
-16. **On this machine that will stop immediately** with an instruction to
-    `brew install ffmpeg`, because the current build has no freetype. That
-    message is the expected result until ffmpeg is replaced.
-17. After installing a full ffmpeg, confirm with
-    `ffmpeg -filters | grep drawtext`, then re-run step 15. Names should sit
-    inside the bottom-left of each tile, on a translucent box.
+```bash
+npm run render -- <sessionId> --sample 20s --background '#101014' --labels
+```
+
+Each tile gets its name bottom-left, white on a translucent pill. Check:
+
+- Every label is the **same height and the same distance from the bottom**,
+  whether or not the name has a descender.
+- A long name is cut with an ellipsis and stays inside its own tile.
+- Nothing needed installing. This is the point: it works on the freetype-less
+  ffmpeg that `--labels-engine drawtext` refuses to run on.
+
+The PNGs are kept in `<out>/labels/` if you want to look at one on its own.
+
+To prove the old path still works, if you ever install a full ffmpeg:
+
+```bash
+npm run render -- <sessionId> --sample 20s --labels-engine drawtext
+```
+
+On this machine that should refuse, naming freetype, before downloading
+anything.
+
 
 ### F. The real render
 

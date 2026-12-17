@@ -34,7 +34,18 @@ import {
   DEFAULT_LOUDNESS,
 } from '../src/lib/render/audio';
 import { parseDuration } from './lib/duration';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import nodePath from 'node:path';
 import { resolveFfmpeg, HOMEBREW_FFMPEG } from './lib/ffmpeg-path';
+import { BUNDLED_FONT, fitText, renderLabelPng, useLabelFont } from './lib/label-png';
+import {
+  LABEL_APPEARANCE,
+  labelMaxWidth,
+  labelPlacement,
+  scaleAppearance,
+} from '../src/lib/render/labels';
 import {
   buildRenderPlan,
   defaultSampleStart,
@@ -153,7 +164,7 @@ function totalMs(participant: ParticipantPlan): number {
   return participant.pieces.reduce((sum, piece) => sum + piece.durationMs, 0);
 }
 
-function main(): void {
+async function main(): Promise<void> {
   // ── --nudge parsing ──────────────────────────────────────────────────────
   {
     check('nudge: plain milliseconds', parseNudge('windows=40').offsetMs === 40);
@@ -786,11 +797,52 @@ function main(): void {
     );
 
     const labelled = gridArgs(tiles, 10_000, 'out.mp4', geometry, {
-      labels: { fontFile: '/f.ttf', fontSize: 36 },
+      labels: { engine: 'drawtext', fontFile: '/f.ttf', fontSize: 36 },
     }).join(' ');
-    check('grid: labels draw each name', labelled.includes("text='Alex'") && labelled.includes("text='Sam'"));
+    check('grid: drawtext labels draw each name',
+      labelled.includes("text='Alex'") && labelled.includes("text='Sam'"));
     check('grid: labels are drawn after compositing, never onto a tile',
       labelled.indexOf('xstack') < labelled.indexOf('drawtext'));
+
+    // The default engine: PNGs drawn here and composited with overlay, so a
+    // build without freetype renders the same video.
+    const img = (path: string, width = 200, height = 50) => ({ path, width, height });
+    const overlaid = gridArgs(tiles, 10_000, 'out.mp4', geometry, {
+      labels: { engine: 'image', images: [img('/l/alex.png'), img('/l/sam.png')], inset: 20 },
+    });
+    const overlaidText = overlaid.join(' ');
+    check('grid: image labels need no drawtext at all', !overlaidText.includes('drawtext'));
+    check('grid: each label is its own input',
+      overlaidText.includes('-i /l/alex.png') && overlaidText.includes('-i /l/sam.png'));
+    check('grid: each label is its own overlay, not one full-frame composite',
+      (overlaidText.match(/overlay=/g) ?? []).length === 2);
+    check('grid: labels are overlaid after the stack',
+      overlaidText.indexOf('xstack') < overlaidText.indexOf('overlay='));
+    check('grid: the last label produces the output stream', overlaidText.includes('[vout]'));
+    check('grid: labels are stills, held for the full duration',
+      (overlaidText.match(/-loop 1/g) ?? []).length === 2);
+
+    // 2x1 grid in 1920x1080: cells are 960 wide, 1080 tall.
+    check('grid: a label sits bottom-left of its own tile, inset',
+      overlaidText.includes('overlay=20:1010'), overlaidText.match(/overlay=[^ :]*:[0-9]+/)?.[0] ?? '');
+    check('grid: the second label sits in the second cell',
+      overlaidText.includes('overlay=980:1010'));
+
+    throws(
+      'grid: a label per tile is required, in tile order',
+      () => gridArgs(tiles, 10_000, 'out.mp4', geometry, {
+        labels: { engine: 'image', images: [img('/l/alex.png')], inset: 20 },
+      }),
+      /they must match/,
+    );
+
+    // A label wider than its tile is clamped rather than allowed to run
+    // across the next person's face.
+    const wide = gridArgs(tiles, 10_000, 'out.mp4', geometry, {
+      labels: { engine: 'image', images: [img('/l/a.png', 4000), img('/l/s.png', 4000)], inset: 20 },
+    }).join(' ');
+    check('grid: an over-wide label is clamped to its tile',
+      wide.includes('overlay=0:1010') && wide.includes('overlay=960:1010'));
 
     const enhanced = gridArgs(tiles, 10_000, 'out.mp4', geometry, {
       audioFiles: ['a.enhanced.wav', 's.enhanced.wav'],
@@ -825,6 +877,113 @@ function main(): void {
     check('ffmpeg: falls back to Homebrew or PATH',
       fallback.reason === 'homebrew' ? fallback.ffmpeg === HOMEBREW_FFMPEG : fallback.ffmpeg === 'ffmpeg',
       `${fallback.ffmpeg} (${fallback.reason})`);
+  }
+
+  // ── Labels ──────────────────────────────────────────────────────────────
+  {
+    check('labels: the bundled font is in the checkout', existsSync(BUNDLED_FONT), BUNDLED_FONT);
+    check('labels: and its licence travels with it',
+      existsSync(BUNDLED_FONT.replace('Inter-SemiBold.ttf', 'Inter-LICENSE.txt')));
+    check('labels: the bundled font loads', useLabelFont() === useLabelFont());
+
+    // Sizes are a fraction of frame height, not constants, or a 30px name
+    // would be right at 1080p and unreadable at 4K.
+    check('labels: 1080p is the reference size',
+      scaleAppearance(LABEL_APPEARANCE, 1080) === LABEL_APPEARANCE);
+    const uhd = scaleAppearance(LABEL_APPEARANCE, 2160);
+    check('labels: 4K doubles them', uhd.fontSize === LABEL_APPEARANCE.fontSize * 2);
+    check('labels: every scaled size stays even',
+      [uhd.fontSize, uhd.paddingX, uhd.paddingY, uhd.inset].every((n) => n % 2 === 0));
+    check('labels: 720p shrinks them but never to nothing',
+      scaleAppearance(LABEL_APPEARANCE, 720).fontSize === 20);
+
+    const tile = { x: 100, y: 200, width: 600, height: 400 };
+    const place = labelPlacement(tile, { path: '', width: 150, height: 50 }, 20);
+    check('labels: placed bottom-left inside the tile',
+      place.x === 120 && place.y === 530, JSON.stringify(place));
+    const huge = labelPlacement(tile, { path: '', width: 9_999, height: 9_999 }, 20);
+    check('labels: an oversized label is clamped to its own tile, not a neighbour\'s',
+      huge.x === tile.x && huge.y === tile.y, JSON.stringify(huge));
+    check('labels: a label never gets the whole tile width',
+      labelMaxWidth(600, 20) < 600 && labelMaxWidth(600, 20) > 0);
+    check('labels: a tiny tile still leaves room for something',
+      labelMaxWidth(10, 20) === 48);
+
+    // Measured, not counted: 'WWWW' and 'llll' are the same length and
+    // nothing like the same width.
+    const width = (text: string) => text.length * 10;
+    check('labels: a name that fits is left alone', fitText(width, 'Sam', 100) === 'Sam');
+    check('labels: a long one is cut and marked',
+      fitText(width, 'Bartholomew Cunningham', 100) === 'Bartholom\u2026',
+      fitText(width, 'Bartholomew Cunningham', 100));
+    check('labels: the result actually fits', width(fitText(width, 'x'.repeat(99), 100)) <= 100);
+    check('labels: an impossible width still returns something drawable',
+      fitText(width, 'Sam', 1) === '\u2026');
+    const real = (text: string) => text.length;
+    check('labels: trailing space is trimmed before the ellipsis',
+      fitText(real, 'Sam Smith', 5) === 'Sam\u2026', fitText(real, 'Sam Smith', 5));
+
+    // Draw real ones. A label that measures correctly and comes out blank
+    // would pass every assertion above and ship a video with no names on it.
+    const dir = await mkdtemp(nodePath.join(tmpdir(), 'studio-labels-'));
+    try {
+      const alex = await renderLabelPng({
+        text: 'Alex',
+        outPath: nodePath.join(dir, 'alex.png'),
+        tileWidth: 960,
+        frameHeight: 1080,
+      });
+      check('labels: a PNG is written', existsSync(alex.path));
+      check('labels: with even dimensions, so it lands on whole chroma samples',
+        alex.width % 2 === 0 && alex.height % 2 === 0, `${alex.width}x${alex.height}`);
+      check('labels: sized to the text, not the tile',
+        alex.width > 40 && alex.width < 300, String(alex.width));
+
+      const png = await readFile(alex.path);
+      check('labels: it really is a PNG',
+        png.subarray(1, 4).toString('ascii') === 'PNG');
+
+      // A wider name must produce a wider pill. If it does not, the font
+      // never loaded and every label is coming out at a fallback width.
+      const long = await renderLabelPng({
+        text: 'Bartholomew Cunningham',
+        outPath: nodePath.join(dir, 'long.png'),
+        tileWidth: 960,
+        frameHeight: 1080,
+      });
+      check('labels: a longer name makes a wider label', long.width > alex.width,
+        `${alex.width} -> ${long.width}`);
+      check('labels: but never wider than its tile allows', long.width <= 960,
+        String(long.width));
+      check('labels: both are the same height, whatever the name',
+        long.height === alex.height);
+
+      // Every label must be the same height whatever the name, or they sit at
+      // different distances from the bottom of the frame and the grid looks
+      // broken. "Greg" has a descender and "Alex" does not.
+      const descender = await renderLabelPng({
+        text: 'Greg',
+        outPath: nodePath.join(dir, 'greg.png'),
+        tileWidth: 960,
+        frameHeight: 1080,
+      });
+      check('labels: a descender does not change the height',
+        descender.height === alex.height, `${alex.height} vs ${descender.height}`);
+
+      const empty = await renderLabelPng({
+        text: '   ',
+        outPath: nodePath.join(dir, 'empty.png'),
+        tileWidth: 960,
+        frameHeight: 1080,
+      });
+      check('labels: a blank name still draws something placeable',
+        empty.width > 0 && empty.height > 0);
+
+      throws('labels: a missing font file is refused',
+        () => useLabelFont('/no/such/font.ttf'), /not found/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 
   // ── Quiet tracks ────────────────────────────────────────────────────────
@@ -874,4 +1033,7 @@ function main(): void {
   if (failed > 0) process.exit(1);
 }
 
-main();
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

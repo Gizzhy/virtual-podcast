@@ -1,5 +1,6 @@
 import { gridLayout, xstackLayout, type ParticipantPlan } from './plan';
 import { escapeFilterValue } from './audio';
+import { labelPlacement, type LabelImage } from './labels';
 
 /**
  * ffmpeg argument lists, built as data.
@@ -316,6 +317,15 @@ export function gridArgs(
       `Got ${options.audioFiles.length} audio file(s) for ${tiles.length} tile(s); they must match`,
     );
   }
+  if (
+    options.labels?.engine === 'image' &&
+    options.labels.images.length !== tiles.length
+  ) {
+    throw new Error(
+      `Got ${options.labels.images.length} label image(s) for ${tiles.length} tile(s); ` +
+        'they must match, in tile order',
+    );
+  }
 
   const { width, height, fps } = geometry;
   // The grid is a reference copy, not an editing master, so it is encoded a
@@ -443,7 +453,27 @@ export function gridArgs(
 
   // Names last, drawn onto the finished composite rather than onto each tile,
   // so a rounded corner can never clip the text.
-  if (options.labels) {
+  if (options.labels?.engine === 'image') {
+    const { images, inset } = options.labels;
+    const boxes = cellBoxes(tiles.length, geometry, options.style?.cellPadding ?? 0);
+
+    // Each label is its own small input and its own overlay. One full-frame
+    // overlay would be tidier to write and much more expensive to run:
+    // overlay only touches the rectangle it is given, so a dozen 200x50 pills
+    // cost a fraction of one 1920x1080 composite per frame.
+    let stream = '[composited]';
+    images.forEach((image, index) => {
+      const box = boxes[index];
+      if (!box) return;
+      const at = labelPlacement(box, image, inset);
+      args.push('-loop', '1', '-framerate', String(fps), '-t', duration, '-i', image.path);
+      const next = index === images.length - 1 ? '[vout]' : `[lab${index}]`;
+      filters.push(`${stream}[${input}:v]overlay=${at.x}:${at.y}:format=auto${next}`);
+      stream = next;
+      input += 1;
+    });
+    if (stream === '[composited]') filters.push('[composited]null[vout]');
+  } else if (options.labels?.engine === 'drawtext') {
     const { labels } = options;
     const padding = options.style?.cellPadding ?? 0;
     const boxes = cellBoxes(tiles.length, geometry, padding);
@@ -544,11 +574,28 @@ export interface FrameStyle {
   readonly cornerRadius: number;
 }
 
-export interface LabelStyle {
-  /** Absolute path to a TrueType font; drawtext cannot work without one. */
-  readonly fontFile: string;
-  readonly fontSize: number;
-}
+/**
+ * How the names get drawn.
+ *
+ * `image` is the default and works on any ffmpeg: the labels are drawn in Node
+ * and composited with `overlay`. `drawtext` is kept for builds that do have
+ * freetype, where it saves writing a handful of PNGs, but it is the optional
+ * path now rather than the only one -- see src/lib/render/labels for why.
+ */
+export type LabelStyle =
+  | {
+      readonly engine: 'image';
+      /** One per tile, in tile order, already drawn and measured. */
+      readonly images: readonly LabelImage[];
+      /** Space between a label and the corner of its tile. */
+      readonly inset: number;
+    }
+  | {
+      readonly engine: 'drawtext';
+      /** Absolute path to a TrueType font; drawtext cannot work without one. */
+      readonly fontFile: string;
+      readonly fontSize: number;
+    };
 
 export function isHexColour(value: string): boolean {
   return /^#?[0-9a-fA-F]{6}$/.test(value);

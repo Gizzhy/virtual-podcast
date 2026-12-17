@@ -54,7 +54,8 @@
  *   --cell-padding <px>    gap around each tile (default 24).
  *   --corner-radius <px>   tile corner radius (default 24).
  *   --labels               draw each person's name on their tile.
- *   --label-font <path>    a TrueType font for the labels.
+ *   --labels-engine <e>    image (default, works anywhere) or drawtext.
+ *   --label-font <path>    a font for the labels; defaults to the bundled one.
  *   --ffmpeg <path>        which ffmpeg to run. Also FFMPEG_PATH. Defaults to
  *                          Homebrew's if it is there, else whatever is on PATH.
  *
@@ -88,6 +89,8 @@ import { FfmpegMissingError, probe } from './lib/ffprobe';
 import { runFfmpeg, runFfmpegCapture } from './lib/ffmpeg';
 import { parseDuration } from './lib/duration';
 import { ffmpegBinary, resolveFfmpeg, useFfmpeg } from './lib/ffmpeg-path';
+import { BUNDLED_FONT, renderLabelPng, useLabelFont } from './lib/label-png';
+import { LABEL_APPEARANCE, scaleAppearance } from '../src/lib/render/labels';
 import { r2Bucket, r2Client } from '../src/lib/r2';
 import { loadSession } from '../src/lib/firebase/sessions-admin';
 import { listSessionTracks } from '../src/lib/firebase/tracks-admin';
@@ -158,6 +161,7 @@ interface Options {
   readonly cellPadding: number;
   readonly cornerRadius: number;
   readonly labels: boolean;
+  readonly labelEngine: LabelEngine;
   readonly labelFont: string | null;
   readonly ffmpegPath: string | null;
   readonly tracksOnly: boolean;
@@ -186,6 +190,7 @@ function parseArgs(argv: readonly string[]): Options {
   let cellPadding = 24;
   let cornerRadius = 24;
   let labels = false;
+  let labelEngine: LabelEngine = 'image';
   let labelFont: string | null = null;
   let ffmpegPath: string | null = null;
   let tracksOnly = false;
@@ -269,6 +274,16 @@ function parseArgs(argv: readonly string[]): Options {
         cornerRadius = Number(next(index, arg));
         index += 1;
         break;
+      case '--labels-engine': {
+        const value = next(index, arg);
+        if (value !== 'image' && value !== 'drawtext') {
+          throw new Error(`--labels-engine must be image or drawtext, got "${value}"`);
+        }
+        labelEngine = value;
+        labels = true;
+        index += 1;
+        break;
+      }
       case '--labels':
         labels = true;
         break;
@@ -361,6 +376,7 @@ function parseArgs(argv: readonly string[]): Options {
     cellPadding,
     cornerRadius,
     labels,
+    labelEngine,
     labelFont,
     ffmpegPath,
     tracksOnly,
@@ -422,17 +438,34 @@ const FONT_CANDIDATES = [
   '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
 ];
 
+export type LabelEngine = 'image' | 'drawtext';
+
 /**
- * Find a font and prove drawtext can use it.
+ * What --labels settled on, decided before anything is downloaded.
  *
- * This fails loudly rather than quietly dropping the labels. Everything else
- * optional here degrades safely — a missing hardware encoder just means a
- * slower render — but a name silently missing from a video you are about to
- * publish is a different kind of problem, and it is cheaper to find out now
- * than after the encode.
+ * Checked this early because everything else optional here degrades safely --
+ * a missing hardware encoder just means a slower render -- but a name silently
+ * missing from a video you are about to publish is a different kind of
+ * problem, and it is cheaper to find out now than after the encode.
  */
-async function resolveLabelFont(explicit: string | null): Promise<LabelStyle> {
-  const candidates = explicit ? [explicit] : FONT_CANDIDATES;
+type LabelSetup =
+  | { readonly engine: 'image'; readonly fontFile: string }
+  | { readonly engine: 'drawtext'; readonly fontFile: string; readonly fontSize: number };
+
+async function resolveLabels(engine: LabelEngine, explicit: string | null): Promise<LabelSetup> {
+  if (engine === 'image') {
+    const fontFile = explicit ?? BUNDLED_FONT;
+    // Load it now. A font that cannot be parsed should say so before the
+    // download, not forty minutes later with the tracks already encoded.
+    useLabelFont(fontFile);
+    return { engine: 'image', fontFile };
+  }
+  return resolveDrawtextFont(explicit);
+}
+
+/** Find a font and prove drawtext can actually use it. */
+async function resolveDrawtextFont(explicit: string | null): Promise<LabelSetup> {
+  const candidates = explicit ? [explicit] : [BUNDLED_FONT, ...FONT_CANDIDATES];
   for (const candidate of candidates) {
     try {
       await stat(candidate);
@@ -444,7 +477,7 @@ async function resolveLabelFont(explicit: string | null): Promise<LabelStyle> {
       '-vf', `drawtext=fontfile='${candidate.replace(/'/g, "\\'")}':text='x':fontsize=24:fontcolor=white`,
       '-f', 'null', '-',
     ]).then(() => true).catch(() => false);
-    if (works) return { fontFile: candidate, fontSize: 36 };
+    if (works) return { engine: 'drawtext', fontFile: candidate, fontSize: 36 };
   }
 
   const hasDrawtext = await ffmpegFilters()
@@ -452,17 +485,53 @@ async function resolveLabelFont(explicit: string | null): Promise<LabelStyle> {
     .catch(() => false);
   if (!hasDrawtext) {
     throw new Error(
-      '--labels needs ffmpeg\'s drawtext filter, and this build does not have it ' +
-        '(it was compiled without freetype).\n' +
-        'Fix it with:  brew install ffmpeg\n' +
-        'Then check with:  ffmpeg -filters | grep drawtext\n' +
-        'Everything else in the render works without it; drop --labels to carry on now.',
+      '--labels-engine drawtext needs ffmpeg\'s drawtext filter, and this build does not ' +
+        'have it (it was compiled without freetype).\n' +
+        'Either drop --labels-engine drawtext to draw the labels here instead, which ' +
+        'works on any build,\n' +
+        'or install a full ffmpeg with:  brew install ffmpeg',
     );
   }
   throw new Error(
-    `--labels could not find a usable font. Tried: ${candidates.join(', ')}.\n` +
+    `--labels-engine drawtext could not find a usable font. Tried: ${candidates.join(', ')}.\n` +
       'Point at one with --label-font /path/to/Font.ttf',
   );
+}
+
+/**
+ * Draw the name labels, now that the tiles and their sizes are known.
+ *
+ * Deferred to here because a label's pixel size depends on the name in it, and
+ * its position depends on the grid shape -- neither of which is known until
+ * every track has been rendered and counted.
+ */
+async function drawLabels(
+  setup: LabelSetup,
+  tiles: readonly GridTile[],
+  geometry: RenderGeometry,
+  style: FrameStyle | undefined,
+  outDir: string,
+): Promise<LabelStyle> {
+  if (setup.engine === 'drawtext') {
+    return { engine: 'drawtext', fontFile: setup.fontFile, fontSize: setup.fontSize };
+  }
+  const appearance = scaleAppearance(LABEL_APPEARANCE, geometry.height);
+  const boxes = cellBoxes(tiles.length, geometry, style?.cellPadding ?? 0);
+  const dir = path.join(outDir, 'labels');
+  await mkdir(dir, { recursive: true });
+
+  const images = await Promise.all(
+    tiles.map((tile, index) =>
+      renderLabelPng({
+        text: tile.displayName ?? tile.slug,
+        outPath: path.join(dir, `${tile.slug}.png`),
+        tileWidth: boxes[index]?.width ?? geometry.width,
+        frameHeight: geometry.height,
+        fontFile: setup.fontFile,
+      }),
+    ),
+  );
+  return { engine: 'image', images, inset: appearance.inset };
 }
 
 /**
@@ -911,9 +980,15 @@ async function main(): Promise<void> {
         `loudness ${options.lufs} LUFS${RESET}`,
     );
   }
-  const labelStyle = options.labels ? await resolveLabelFont(options.labelFont) : null;
-  if (labelStyle) {
-    console.log(`${GREEN}--labels${RESET} ${DIM}${labelStyle.fontFile}${RESET}`);
+  const labelSetup = options.labels
+    ? await resolveLabels(options.labelEngine, options.labelFont)
+    : null;
+  if (labelSetup) {
+    const bundled = labelSetup.fontFile === BUNDLED_FONT ? ' (bundled)' : '';
+    console.log(
+      `${GREEN}--labels${RESET} ${DIM}${labelSetup.engine}, ` +
+        `${path.basename(labelSetup.fontFile)}${bundled}${RESET}`,
+    );
   }
 
   const geometry: RenderGeometry = {
@@ -1142,11 +1217,15 @@ async function main(): Promise<void> {
       );
     }
 
+    const labels = labelSetup
+      ? await drawLabels(labelSetup, rendered, geometry, style, options.outDir)
+      : undefined;
+
     written.push(
       await renderGrid(rendered, options.outDir, geometry, plan.durationMs, options.verbose, {
         style,
         maskPath,
-        labels: labelStyle ?? undefined,
+        labels,
         audioFiles: enhancedWavs.length > 0 ? enhancedWavs : undefined,
         mixStages,
       }),

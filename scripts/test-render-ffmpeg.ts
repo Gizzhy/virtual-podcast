@@ -47,6 +47,12 @@ import {
   DEFAULT_LOUDNESS,
 } from '../src/lib/render/audio';
 import { sliceRenderPlan } from '../src/lib/render/plan';
+import { renderLabelPng } from './lib/label-png';
+import {
+  LABEL_APPEARANCE,
+  labelPlacement,
+  scaleAppearance,
+} from '../src/lib/render/labels';
 import { probe } from './lib/ffprobe';
 import { runFfmpeg } from './lib/ffmpeg';
 import type { RecordingTrack, Session } from '../src/types';
@@ -729,6 +735,75 @@ async function main(): Promise<void> {
       const tileEdge = await pixelAt(framed, box.x + Math.floor(box.width / 2), box.y + 2, 2);
       check('background: tiles keep their straight edges', !near(tileEdge, MAGENTA, 60),
         `rgb(${tileEdge.join(',')})`);
+
+      // ── Labels, drawn here and overlaid ─────────────────────────────────
+      //
+      // The whole point of drawing these in Node is that they work on an
+      // ffmpeg without freetype, so this must not need drawtext -- and the
+      // only way to know a name reached the video is to look at the pixels
+      // where it should be.
+      const labelDir = path.join(outDir, 'labels');
+      await mkdir(labelDir, { recursive: true });
+      const appearance = scaleAppearance(LABEL_APPEARANCE, GEOMETRY.height);
+      const images = await Promise.all(
+        tiles.map((tile, index) =>
+          renderLabelPng({
+            text: tile.displayName ?? tile.slug,
+            outPath: path.join(labelDir, `${tile.slug}.png`),
+            tileWidth: boxes[index]?.width ?? GEOMETRY.width,
+            frameHeight: GEOMETRY.height,
+          }),
+        ),
+      );
+
+      const labelled = path.join(outDir, 'final-labelled.mp4');
+      const labelArgs = gridArgs(tiles, plan.durationMs, labelled, GEOMETRY, {
+        style: { background: '#ff00ff', cellPadding: 24, cornerRadius: 40 },
+        maskPath,
+        labels: { engine: 'image', images, inset: appearance.inset },
+      });
+      check('labels: the command never mentions drawtext',
+        !labelArgs.join(' ').includes('drawtext'));
+      await runFfmpeg(labelArgs, { label: 'labelled grid' });
+
+      const labelledVideo = (await probe(labelled)).streams.find((s) => s.codec_type === 'video');
+      check('labels: the frame is still 1920x1080',
+        labelledVideo?.width === 1920 && labelledVideo?.height === 1080,
+        `${labelledVideo?.width}x${labelledVideo?.height}`);
+
+      const first = images[0];
+      if (!first) throw new Error('no label image');
+      const at = labelPlacement(box, first, appearance.inset);
+
+      // Somewhere across the text there must be a white pixel: the glyphs are
+      // white. Scan the band rather than guessing a point, since where a
+      // letter falls depends on the name. Scan the SAME band in the
+      // unlabelled render too -- a bright pixel only proves a label arrived
+      // if the picture underneath was not already bright there.
+      const scanBrightest = async (file: string): Promise<number> => {
+        let brightest = 0;
+        for (let dx = appearance.paddingX; dx < first.width - appearance.paddingX; dx += 2) {
+          for (let dy = appearance.paddingY; dy < first.height - appearance.paddingY; dy += 2) {
+            const px = await pixelAt(file, at.x + dx, at.y + dy, 2);
+            brightest = Math.max(brightest, Math.min(...px));
+          }
+        }
+        return brightest;
+      };
+      const withLabel = await scanBrightest(labelled);
+      const withoutLabel = await scanBrightest(framed);
+      check('labels: white glyphs actually reached the video', withLabel > 180,
+        `brightest neutral pixel in the label: ${withLabel}`);
+      check('labels: and they came from the label, not the picture underneath',
+        withLabel > withoutLabel + 60, `${withoutLabel} unlabelled -> ${withLabel} labelled`);
+
+      // And nothing was painted outside the pill: a label that bled over the
+      // tile would be worse than no label.
+      const aboveLabel = await pixelAt(labelled, at.x + 4, at.y - 8, 2);
+      const sameAboveUnlabelled = await pixelAt(framed, at.x + 4, at.y - 8, 2);
+      check('labels: nothing is drawn above the pill',
+        near(aboveLabel, sameAboveUnlabelled, 24),
+        `rgb(${aboveLabel.join(',')}) vs rgb(${sameAboveUnlabelled.join(',')})`);
     }
   } finally {
     await rm(workDir, { recursive: true, force: true });
