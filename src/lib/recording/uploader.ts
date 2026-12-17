@@ -3,13 +3,15 @@ import { authedFetch } from '@/lib/auth';
 import type { UploadState } from '@/lib/livekit/signals';
 import {
   getTrack,
-  pendingBytes,
-  readPendingChunks,
+  readByteRange,
   recordUploadedPart,
+  resetUploadProgress,
   updateTrack,
-  uploadWatermark,
+  uploadCanResume,
+  uploadOffset,
   type LocalTrackRecord,
 } from './chunk-store';
+import { nextPart } from './slicing';
 
 export interface UploadProgress {
   readonly trackId: string;
@@ -42,6 +44,9 @@ function sleep(ms: number): Promise<void> {
 
 class UploadAbortedError extends Error {}
 
+/** A fault worth no retries: retrying cannot change the outcome. */
+class PermanentUploadError extends Error {}
+
 /**
  * Uploads one track to R2 while it is still being recorded.
  *
@@ -51,18 +56,20 @@ class UploadAbortedError extends Error {}
  *   reads from there, so the network is never in the capture path and a failed
  *   upload cannot cost a frame.
  *
- * - Chunks are coalesced into parts of at least `minPartBytes` because S3 and
- *   R2 reject multipart parts under 5 MiB, except the last one. A 2 s chunk at
- *   5 Mbps is about 1.25 MB, so roughly six chunks make a part.
+ * - The track is treated as one byte stream and cut into parts of exactly
+ *   `partBytes`, splitting chunks wherever the arithmetic lands. R2 rejects a
+ *   completion whose non-trailing parts differ in length, and it only says so
+ *   at the very end — so part sizes are decided by offset arithmetic, never by
+ *   how the chunks happened to fall. See slicing.ts.
  *
- * - Every accepted part is recorded in IndexedDB with the chunk range it
- *   covers *before* the next part is attempted. That record is the resume
- *   point: a tab that dies mid-session comes back, reads the watermark, and
- *   continues from the next chunk.
+ * - Every accepted part is recorded in IndexedDB with its byte offset *before*
+ *   the next part is attempted. That record is the resume point: a tab that
+ *   dies mid-session comes back, reads the contiguous accepted offset, and
+ *   continues from that exact byte.
  *
- * - The final part is allowed to be short, which is why `finish()` exists
- *   separately from the drain loop: only once the recorder has stopped do we
- *   know a short tail is the end rather than a pause.
+ * - The final part is the only one allowed to be short, which is why
+ *   `finish()` exists separately from the drain loop: only once the recorder
+ *   has stopped do we know a short tail is the end rather than a pause.
  */
 export class TrackUploader {
   private running = false;
@@ -83,22 +90,35 @@ export class TrackUploader {
     return this.state;
   }
 
-  /** Open (or resume) the multipart upload and start draining. */
+  get lastError(): string | null {
+    return this.error;
+  }
+
+  /**
+   * Open (or resume) the multipart upload and start draining.
+   *
+   * Safe to call on an uploader that previously failed: that is what a retry
+   * is. Only a drain already in flight makes this a no-op.
+   */
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
     this.aborted = false;
+    this.finishing = false;
+    this.error = null;
     this.setState('uploading');
+    this.loop = this.run();
+  }
 
+  private async run(): Promise<void> {
     try {
       await this.ensureUploadOpen();
+      await this.drain();
     } catch (cause) {
-      this.fail(cause);
+      if (!(cause instanceof UploadAbortedError)) this.fail(cause);
+    } finally {
       this.running = false;
-      return;
     }
-
-    this.loop = this.drain();
   }
 
   /** New chunks are available. */
@@ -108,12 +128,13 @@ export class TrackUploader {
 
   /**
    * The recorder has stopped: flush whatever is left, including a final part
-   * below the 5 MiB floor, then complete the upload.
+   * below the part size, then complete the upload.
    */
   async finish(): Promise<void> {
     this.finishing = true;
     this.notify();
-    if (this.loop) await this.loop;
+    const loop = this.loop;
+    if (loop) await loop;
     if (this.aborted || this.state === 'failed') return;
 
     try {
@@ -121,6 +142,12 @@ export class TrackUploader {
     } catch (cause) {
       this.fail(cause);
     }
+  }
+
+  /** Resume (or restart) a stopped track's upload and carry it to completion. */
+  async retry(): Promise<void> {
+    await this.start();
+    await this.finish();
   }
 
   /** Stop without completing; used when a track is discarded. */
@@ -148,7 +175,7 @@ export class TrackUploader {
     this.events.onProgress({
       trackId: this.trackId,
       state: this.state,
-      uploadedBytes: record?.uploadedBytes ?? 0,
+      uploadedBytes: record ? uploadOffset(record) : 0,
       recordedBytes: record?.bytes ?? 0,
       partsUploaded: record?.uploadedParts.length ?? 0,
       error: this.error,
@@ -158,7 +185,7 @@ export class TrackUploader {
 
   private async load(): Promise<LocalTrackRecord> {
     const record = await getTrack(this.trackId);
-    if (!record) throw new Error(`No local record for track ${this.trackId}`);
+    if (!record) throw new PermanentUploadError(`No local record for track ${this.trackId}`);
     this.record = record;
     return record;
   }
@@ -169,10 +196,33 @@ export class TrackUploader {
    * The route is idempotent per trackId, so calling it again after a reload
    * hands back the same uploadId and key rather than orphaning the parts
    * already uploaded.
+   *
+   * Two cases force a fresh upload instead. An upload flagged by the migration
+   * was built from variable-size parts and R2 will refuse to complete it; and
+   * an upload whose recorded parts are not uniformly sized is the same problem
+   * caught defensively. Both abandon the old upload server-side and start
+   * again from byte zero, which costs bandwidth but is the only way to end
+   * with a valid object.
    */
   private async ensureUploadOpen(): Promise<LocalTrackRecord> {
-    const record = await this.load();
-    if (record.uploadId && record.r2Key) return record;
+    let record = await this.load();
+
+    const mustRestart = record.uploadRestartRequired || !uploadCanResume(record);
+    if (mustRestart && record.uploadedParts.length > 0) {
+      console.warn('[uploader] restarting upload: recorded parts cannot be completed', {
+        trackId: this.trackId,
+        parts: record.uploadedParts.length,
+      });
+    }
+    if (mustRestart) {
+      const reset = await resetUploadProgress(this.trackId);
+      if (reset) {
+        record = reset;
+        this.record = reset;
+      }
+    } else if (record.uploadId && record.r2Key) {
+      return record;
+    }
 
     const response = await authedFetch('/api/upload/create', {
       method: 'POST',
@@ -188,11 +238,19 @@ export class TrackUploader {
         frameRate: record.frameRate,
         audioSampleRate: record.audioSampleRate,
         audioChannelCount: null,
+        // Abandon whatever is open server-side and give us a clean uploadId.
+        restart: mustRestart,
       }),
     });
     if (!response.ok) {
       const payload = (await response.json().catch(() => ({}))) as { error?: string };
-      throw new Error(payload.error ?? `Could not open the upload (${response.status})`);
+      const message = payload.error ?? `Could not open the upload (${response.status})`;
+      // A 4xx here is a judgement from the server — the session is gone, or
+      // this track is not ours. Retrying it on a loop helps nobody.
+      if (response.status >= 400 && response.status < 500) {
+        throw new PermanentUploadError(message);
+      }
+      throw new Error(message);
     }
     const opened = (await response.json()) as { r2Key: string; uploadId: string };
 
@@ -200,53 +258,46 @@ export class TrackUploader {
       r2Key: opened.r2Key,
       uploadId: opened.uploadId,
       uploadState: 'uploading',
+      uploadError: null,
+      uploadRestartRequired: false,
+      needsUploadChoice: false,
+      ...(mustRestart ? { uploadedParts: [], uploadedBytes: 0 } : {}),
     });
     if (!updated) throw new Error('Local track record vanished while opening the upload');
     this.record = updated;
-    console.info('[uploader] upload open', { trackId: this.trackId, key: opened.r2Key });
+    console.info('[uploader] upload open', {
+      trackId: this.trackId,
+      key: opened.r2Key,
+      restarted: mustRestart,
+    });
     return updated;
   }
 
   private async drain(): Promise<void> {
-    const { minPartBytes } = CAPTURE.upload;
+    const { partBytes } = CAPTURE.upload;
 
     while (!this.aborted) {
-      let record: LocalTrackRecord;
-      try {
-        record = await this.load();
-      } catch (cause) {
-        this.fail(cause);
-        return;
-      }
+      const record = await this.load();
 
-      const watermark = uploadWatermark(record);
-      const outstanding = pendingBytes(record);
-      const readyForPart = outstanding >= minPartBytes;
-      const flushingTail = this.finishing && outstanding > 0;
+      const plan = nextPart({
+        totalBytes: record.bytes,
+        uploadedBytes: uploadOffset(record),
+        partBytes,
+        finished: this.finishing,
+      });
 
-      if (!readyForPart && !flushingTail) {
-        if (this.finishing) return; // nothing left and the recorder has stopped
-        await this.waitForWork();
-        continue;
-      }
-
-      const next = await readPendingChunks(record.trackId, watermark, minPartBytes * 2);
-      if (next.blobs.length === 0) {
+      if (!plan) {
+        // Either more bytes are still coming, or the stream is fully uploaded
+        // and finish() will complete it.
         if (this.finishing) return;
         await this.waitForWork();
         continue;
       }
 
-      // Part numbers are 1-based and must be contiguous for completion.
-      const partNumber = record.uploadedParts.length + 1;
-      try {
-        await this.uploadPart(record, partNumber, next);
-      } catch (cause) {
-        if (cause instanceof UploadAbortedError) return;
-        this.fail(cause);
-        return;
-      }
+      await this.uploadPart(record, plan.partNumber, plan.byteOffset, plan.bytes);
     }
+
+    throw new UploadAbortedError();
   }
 
   private waitForWork(): Promise<void> {
@@ -269,11 +320,23 @@ export class TrackUploader {
   private async uploadPart(
     record: LocalTrackRecord,
     partNumber: number,
-    payload: { blobs: Blob[]; bytes: number; firstIndex: number; lastIndex: number },
+    byteOffset: number,
+    bytes: number,
   ): Promise<void> {
+    const slice = await readByteRange(record.trackId, byteOffset, bytes);
+    if (slice.bytes !== bytes) {
+      // Chunks are missing from the middle of the stream. Uploading a short
+      // part here would put a hole in the finished file and R2 would accept it
+      // without complaint, so this stops instead.
+      throw new PermanentUploadError(
+        `Could not read bytes ${byteOffset}–${byteOffset + bytes} of the recording ` +
+          `(found ${slice.bytes} of ${bytes}). Some chunks are missing from local storage.`,
+      );
+    }
+
     // No MIME type on the part blob: fetch would otherwise send a Content-Type
     // header the presigned URL did not sign.
-    const body = new Blob(payload.blobs);
+    const body = slice.blob;
     const { maxPartRetries } = CAPTURE.upload;
 
     for (let attempt = 0; attempt <= maxPartRetries; attempt += 1) {
@@ -295,7 +358,7 @@ export class TrackUploader {
         const etag = response.headers.get('etag');
         if (!etag) {
           // Almost always a CORS misconfiguration rather than a transient fault.
-          throw new Error(
+          throw new PermanentUploadError(
             'R2 did not expose an ETag header. Add "ExposeHeaders": ["ETag"] to the bucket CORS policy.',
           );
         }
@@ -303,23 +366,23 @@ export class TrackUploader {
         const updated = await recordUploadedPart(record.trackId, {
           partNumber,
           etag,
-          firstChunkIndex: payload.firstIndex,
-          lastChunkIndex: payload.lastIndex,
-          bytes: payload.bytes,
+          byteOffset,
+          bytes,
         });
         if (updated) this.record = updated;
         console.info('[uploader] part accepted', {
           trackId: record.trackId,
           partNumber,
-          bytes: payload.bytes,
-          chunks: `${payload.firstIndex}-${payload.lastIndex}`,
+          byteOffset,
+          bytes,
         });
         this.emit();
         return;
       } catch (cause) {
         if (cause instanceof UploadAbortedError) throw cause;
+        if (cause instanceof PermanentUploadError) throw cause;
+        if (attempt === maxPartRetries) throw cause;
         const message = cause instanceof Error ? cause.message : String(cause);
-        if (message.includes('ExposeHeaders') || attempt === maxPartRetries) throw cause;
         console.warn(`[uploader] part ${partNumber} attempt ${attempt + 1} failed: ${message}`);
         await sleep(backoffDelay(attempt));
       }
@@ -337,14 +400,19 @@ export class TrackUploader {
         partNumber,
         // Piggyback progress for the host's view instead of a separate call.
         completedPart: {
-          partsUploaded: record.uploadedParts.length,
-          bytesUploaded: record.uploadedBytes,
+          partsUploaded: this.record?.uploadedParts.length ?? 0,
+          bytesUploaded: this.record ? uploadOffset(this.record) : 0,
         },
       }),
     });
     if (!response.ok) {
       const payload = (await response.json().catch(() => ({}))) as { error?: string };
-      throw new Error(payload.error ?? `Could not presign part ${partNumber} (${response.status})`);
+      const message =
+        payload.error ?? `Could not presign part ${partNumber} (${response.status})`;
+      if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+        throw new PermanentUploadError(message);
+      }
+      throw new Error(message);
     }
     const { url } = (await response.json()) as { url: string };
     return url;
@@ -360,6 +428,14 @@ export class TrackUploader {
       throw new Error('Nothing was uploaded, so there is no multipart upload to complete');
     }
 
+    const uploaded = uploadOffset(record);
+    if (uploaded !== record.bytes) {
+      // Completing now would publish a truncated recording.
+      throw new Error(
+        `Only ${uploaded} of ${record.bytes} bytes are in R2, so the upload is not finished.`,
+      );
+    }
+
     const response = await authedFetch('/api/upload/complete', {
       method: 'POST',
       body: JSON.stringify({
@@ -368,8 +444,9 @@ export class TrackUploader {
         parts: record.uploadedParts.map((part) => ({
           partNumber: part.partNumber,
           etag: part.etag,
+          bytes: part.bytes,
         })),
-        bytesUploaded: record.uploadedBytes,
+        bytesUploaded: uploaded,
         measuredFrameRate: record.measuredFrameRate,
         minFrameRate: record.minFrameRate,
         resolutionDrifts: record.drifts.length,
@@ -384,6 +461,8 @@ export class TrackUploader {
       uploadState: 'complete',
       uploadComplete: true,
       uploadError: null,
+      uploadRestartRequired: false,
+      needsUploadChoice: false,
     });
     if (updated) this.record = updated;
     console.info('[uploader] complete', { trackId: this.trackId, key: record.r2Key });

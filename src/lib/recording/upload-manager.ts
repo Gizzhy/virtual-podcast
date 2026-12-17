@@ -1,4 +1,10 @@
-import { findPendingUploads, getTrack, type LocalTrackRecord } from './chunk-store';
+import {
+  findPendingUploads,
+  findUnclaimedTracks,
+  getTrack,
+  updateTrack,
+  type LocalTrackRecord,
+} from './chunk-store';
 import { TrackUploader, type UploadProgress } from './uploader';
 
 /**
@@ -8,6 +14,9 @@ import { TrackUploader, type UploadProgress } from './uploader';
  * on load it scans IndexedDB for tracks whose chunks R2 has not accepted yet,
  * and resumes them without anybody pressing anything. A tab that died during
  * last night's session finishes its upload the next time the page is opened.
+ *
+ * A failed upload counts as pending. The usual cause is a network that went
+ * away, and a page load is usually the moment it came back.
  */
 export class UploadManager {
   private readonly uploaders = new Map<string, TrackUploader>();
@@ -49,6 +58,24 @@ export class UploadManager {
     await uploader.finish();
   }
 
+  /**
+   * Push one stopped track to completion, by hand.
+   *
+   * Used by the Retry button and by the Upload choice on a recording that
+   * predates uploading. The uploader decides whether that means resuming from
+   * the last accepted byte or abandoning an uncompletable upload and starting
+   * again; either way the chunks on disk are untouched.
+   */
+  async retry(trackId: string): Promise<void> {
+    await this.uploaderFor(trackId).retry();
+  }
+
+  /** Adopt a recording that was waiting for a decision, then upload it. */
+  async claim(trackId: string): Promise<void> {
+    await updateTrack(trackId, { needsUploadChoice: false, uploadError: null });
+    await this.retry(trackId);
+  }
+
   abort(trackId: string): void {
     this.uploaders.get(trackId)?.abort();
     this.uploaders.delete(trackId);
@@ -77,19 +104,25 @@ export class UploadManager {
       pending.map((track) => ({
         trackId: track.trackId,
         pending: track.bytes - track.uploadedBytes,
+        previousError: track.uploadError,
+        restart: track.uploadRestartRequired,
       })),
     );
 
     for (const track of pending) {
       const uploader = this.uploaderFor(track.trackId);
-      await uploader.start();
       // Not awaited as a group: a slow resume must not block the UI, and each
       // uploader reports its own progress as it goes.
-      void uploader.finish().catch((cause: unknown) => {
+      void uploader.retry().catch((cause: unknown) => {
         console.warn('[uploads] resume failed', track.trackId, cause);
       });
     }
     return pending;
+  }
+
+  /** Recordings that predate uploading and need an explicit Upload or Discard. */
+  async unclaimed(): Promise<LocalTrackRecord[]> {
+    return findUnclaimedTracks();
   }
 
   /** True when nothing is left to upload for any known track. */

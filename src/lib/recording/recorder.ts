@@ -152,6 +152,8 @@ export class TrackRecorder {
       uploadState: 'idle',
       uploadError: null,
       uploadComplete: false,
+      uploadRestartRequired: false,
+      needsUploadChoice: false,
     };
     await putTrack(record);
 

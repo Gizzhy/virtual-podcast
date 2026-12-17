@@ -1,4 +1,7 @@
-import { CreateMultipartUploadCommand } from '@aws-sdk/client-s3';
+import {
+  AbortMultipartUploadCommand,
+  CreateMultipartUploadCommand,
+} from '@aws-sdk/client-s3';
 import { BadRequestError, handleJsonRoute, requireRoomId, requireSessionId } from '@/lib/api-route';
 import { createOrGetTrack } from '@/lib/firebase/tracks-admin';
 import { isValidId } from '@/lib/ids';
@@ -75,6 +78,18 @@ export async function POST(request: Request) {
         );
         if (!result.UploadId) throw new Error('R2 did not return an UploadId');
         return result.UploadId;
+      },
+      {
+        restart: body.restart === true,
+        abortUpload: async (key, uploadId) => {
+          await r2Client().send(
+            new AbortMultipartUploadCommand({
+              Bucket: r2Bucket(),
+              Key: key,
+              UploadId: uploadId,
+            }),
+          );
+        },
       },
     );
 

@@ -175,6 +175,70 @@ blocked from recording by their webcam's channel layout.
 
 ---
 
+## The part-size rule
+
+R2 is stricter than S3 about multipart uploads, and it matters more than the
+difference sounds.
+
+S3 requires every part except the last to be **at least 5 MiB**. R2 requires
+every part except the last to be **exactly the same size**:
+
+```
+InvalidPart: All non-trailing parts must have the same length.
+```
+
+`CompleteMultipartUpload` is the first call that sees all the part sizes
+together, so every individual `PUT` succeeds and the upload is only rejected at
+the very end. An hour-long session uploads happily and then fails on its last
+request. That is the worst possible place to discover a framing bug, and it is
+exactly where the first build discovered it.
+
+So a recording is not uploaded as a sequence of chunks. It is treated as **one
+byte stream** — the chunks concatenated in index order, which is the byte
+sequence `MediaRecorder` would have produced as a single blob — and part N
+covers bytes `[(N-1) × 8 MiB, N × 8 MiB)`. Chunk boundaries are irrelevant to
+it: a chunk is split across two parts whenever the arithmetic says so, which in
+practice is nearly always. Only the final part may be short.
+
+Two consequences worth naming:
+
+- **The resume point is a byte offset, never a chunk index.** A chunk index
+  cannot express "half of chunk 41 is already in R2", and a resume that
+  re-aligned to a chunk boundary would silently produce a differently-sized
+  part — the same bug again, one reload later. Each stored chunk carries its
+  own `byteOffset`, assigned inside the same transaction that appends it.
+
+- **An upload with uneven parts cannot be repaired, only restarted.** On load,
+  any upload whose recorded parts are not uniformly sized is abandoned
+  server-side and re-sent from byte zero. That costs bandwidth, but nothing is
+  at risk: the recording lives on the participant's own disk until R2 confirms
+  the object, so a restart re-reads from a file that is already complete.
+
+Three layers defend it: `npm run test:slicing` checks the arithmetic with no
+network, `npm run check:r2` proves the rule is still real against the live
+bucket, and `/api/upload/complete` rejects an uneven part list with a message
+naming the offending part instead of passing it to R2 for an opaque refusal.
+
+---
+
+## "Storage is not marked persistent"
+
+Expected, and not a problem. `navigator.storage.persist()` is not a prompt:
+Chrome decides silently, granting it to sites that are installed, bookmarked,
+or visited often, and refusing otherwise. A freshly-opened deployment is
+refused every time, and there is nothing for the person to accept.
+
+What it costs: IndexedDB stays in the "best effort" bucket, which Chrome may
+evict **under genuine disk pressure**, least-recently-used origin first. Since
+chunks are uploaded continuously while recording rather than at the end, the
+window in which eviction could cost anything is small. Bookmarking the room
+link is enough to get it granted on a machine that will be used again.
+
+The panel says this rather than warning, because a scary message about a
+condition nobody can act on just teaches people to ignore panels.
+
+---
+
 ## Why headphones
 
 The camera and mic tracks published to LiveKit are the *same* tracks
@@ -447,11 +511,26 @@ still empty, so uploads cannot work until they are filled in. Then:
 npm run check:r2
 ```
 
-That does one real multipart round trip against your bucket (create, presign,
-PUT two parts, complete, head, delete) under a `_preflight/` key and cleans up
-after itself. It verifies credentials, path-style addressing and presigning.
-It cannot verify CORS — Node ignores CORS, browsers do not — so a missing
+That does two real multipart round trips against your bucket under a
+`_preflight/` key and cleans up after itself, uploading about 29 MiB in all.
+
+- The first is the shape the uploader produces: three parts, two of them
+  exactly 8 MiB and a short one at the end. Two full-size parts is the minimum
+  that can show non-trailing parts being equal.
+- The second deliberately sends **uneven** non-trailing parts and expects
+  `CompleteMultipartUpload` to fail. See "The part-size rule" below.
+
+It verifies credentials, path-style addressing and presigning. It cannot
+verify CORS — Node ignores CORS, browsers do not — so a missing
 `ExposeHeaders: ["ETag"]` only shows up in step 6 below.
+
+```bash
+npm run test:slicing   # no network, no bucket needed
+```
+
+checks the part arithmetic itself: random chunk sizes in, every non-trailing
+part exactly 8 MiB out, and the parts concatenated byte-for-byte equal to the
+chunks.
 
 ### A. Uploading while recording
 
@@ -460,9 +539,9 @@ It cannot verify CORS — Node ignores CORS, browsers do not — so a missing
    with the object key, which should read
    `sessions/<sessionId>/<your-name>-<trackId>.mkv`.
 3. After roughly 15 seconds the first part lands:
-   `[uploader] part accepted { partNumber: 1, bytes: ~8MB, chunks: "0-6" }`.
-   Parts are 8 MiB because S3 and R2 reject multipart parts under 5 MiB except
-   the last, so chunks are coalesced until there are enough.
+   `[uploader] part accepted { partNumber: 1, byteOffset: 0, bytes: 8388608 }`.
+   Every part except the last is exactly 8388608 bytes — see "The part-size
+   rule" below for why that is not negotiable.
 4. Watch the host's **Per person** list: each row gets a progress bar, a
    percentage and `uploading`. Your own row is under "Your local recording".
 5. Firestore: `sessions/<id>/tracks/<trackId>` exists with `r2Key`, `uploadId`,
@@ -502,9 +581,10 @@ This is the one worth being thorough about.
     - a blue "Resuming an earlier upload" panel appears;
     - remaining parts upload and the track completes.
 15. Check that it resumed rather than restarted: the part numbers in the
-    console continue from where they stopped, they do not begin again at 1.
-    The resume point comes from the part records in IndexedDB, each of which
-    stores the chunk range it covers.
+    console continue from where they stopped, they do not begin again at 1,
+    and each `byteOffset` is the previous one plus 8388608. The resume point
+    is a byte offset held in IndexedDB, not a chunk index — a part boundary
+    almost always falls in the middle of a chunk.
 16. Confirm the finished object in R2 is the full length, and
     `npm run verify` PASSes on it.
 17. Repeat with the network instead of the tab: turn Wi-Fi off mid-recording
@@ -519,12 +599,38 @@ This is the one worth being thorough about.
     chunks are deleted. Anything abandoned without that call is swept by the
     bucket lifecycle rule after 7 days.
 
+### E. Retrying a failed upload
+
+19. With a track still uploading, turn Wi-Fi off and leave it off until the
+    retries are exhausted (six attempts with backoff, about a minute). The
+    track goes red and shows **the actual error message**, not just "failed".
+20. Turn Wi-Fi back on and press **Retry upload** on that track. It continues
+    from the last byte R2 accepted; the console shows the part numbers carrying
+    on rather than restarting.
+21. Reload the page instead of pressing the button: a failed track resumes on
+    its own, logging `[uploads] resuming` with `previousError`. Failed tracks
+    are included in the resume scan deliberately — the usual cause is a network
+    that went away, and a reload is usually the moment it came back.
+
+### F. Recordings made before uploading existed
+
+22. Any track recorded in Phase 2 appears in an amber **Older recordings are
+    waiting for a decision** panel with **Upload**, **Download** and
+    **Discard** buttons, and is kept out of the automatic resume until you
+    choose. Those recordings have no upload to resume and their session may
+    long since have been closed, so pushing them at R2 on every page load would
+    only generate noise.
+23. Press **Upload** on one. If its session is still in Firestore it uploads
+    normally. If the server refuses it, the panel says so with the server's own
+    message — download it and discard it; the file itself is fine.
+
 ### What I would like to know from your run
 
 - Did `npm run check:r2` pass, and did the browser ever report the ETag error?
 - Upload throughput: did uploads keep pace with recording, or was there a
   backlog at stop, and how long did it take to drain?
-- Did the hard-kill resume continue from the right part number?
+- Did the hard-kill resume continue from the right part number and byte offset?
+- Did the four pre-Phase-3 recordings upload, or did the server refuse them?
 - Bitrates: at 720p you should see ~5 Mbps, so roughly 40 MB per minute per
   person. Does that match the byte totals?
 - Any R2 Class A operation surprises in the Cloudflare dashboard?

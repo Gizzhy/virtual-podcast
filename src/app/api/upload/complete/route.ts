@@ -1,5 +1,6 @@
 import { CompleteMultipartUploadCommand, type CompletedPart } from '@aws-sdk/client-s3';
 import { BadRequestError, handleJsonRoute, requireSessionId } from '@/lib/api-route';
+import { CAPTURE } from '@/lib/capture-config';
 import {
   markTrackComplete,
   markTrackFailed,
@@ -13,6 +14,8 @@ export const dynamic = 'force-dynamic';
 interface PartInput {
   readonly partNumber: number;
   readonly etag: string;
+  /** Size the client sent this part as. Checked, not trusted. */
+  readonly bytes: number | null;
 }
 
 function parseParts(value: unknown): PartInput[] {
@@ -32,7 +35,12 @@ function parseParts(value: unknown): PartInput[] {
     if (typeof etag !== 'string' || etag.length === 0) {
       throw new BadRequestError('Each part needs an etag');
     }
-    return { partNumber: partNumber as number, etag };
+    const bytes = record.bytes;
+    return {
+      partNumber: partNumber as number,
+      etag,
+      bytes: typeof bytes === 'number' && Number.isFinite(bytes) ? bytes : null,
+    };
   });
 
   parts.sort((a, b) => a.partNumber - b.partNumber);
@@ -43,15 +51,33 @@ function parseParts(value: unknown): PartInput[] {
       );
     }
   }
+
+  // R2 requires every non-trailing part to be exactly the same length, and
+  // only says so from CompleteMultipartUpload — at the end of an upload that
+  // may have been running for an hour. Catching it here turns an opaque
+  // "InvalidPart: All non-trailing parts must have the same length" into a
+  // message that names which part is wrong, and costs one comparison.
+  const expected = CAPTURE.upload.partBytes;
+  for (const part of parts.slice(0, -1)) {
+    if (part.bytes !== null && part.bytes !== expected) {
+      throw new BadRequestError(
+        `Part ${part.partNumber} is ${part.bytes} bytes, but every part except the last ` +
+          `must be exactly ${expected}. R2 rejects uploads with uneven parts, so this ` +
+          'upload has to be restarted rather than completed.',
+      );
+    }
+  }
+
   return parts;
 }
 
 /**
  * Finish the multipart upload and mark the track complete.
  *
- * S3 rejects a completion whose part list does not match what it holds, so the
- * contiguity check above fails fast with a clear message rather than letting
- * R2 answer with an opaque InvalidPart.
+ * S3 rejects a completion whose part list does not match what it holds, and R2
+ * additionally rejects one whose non-trailing parts differ in length. Both
+ * checks happen above, so a bad part list fails with a message that says which
+ * part and why, rather than R2's opaque InvalidPart.
  *
  * Only after R2 confirms the object does the track become `complete` in
  * Firestore, because that flag is what the UI turns into "Safe to leave" and

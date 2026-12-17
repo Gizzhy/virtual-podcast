@@ -22,6 +22,7 @@ import {
   deleteTrack,
   getTrack,
   findRecoverableTracks,
+  findUnclaimedTracks,
   requestPersistentStorage,
   storageEstimate,
   updateTrack,
@@ -65,6 +66,11 @@ export interface RecordingController {
   /** True when nothing is recording and every byte on disk is in R2. */
   readonly safeToLeave: boolean;
   readonly resumedTrackCount: number;
+  /**
+   * Recordings made before uploading existed, which need an explicit decision
+   * rather than being pushed at R2 on every page load.
+   */
+  readonly unclaimedTracks: readonly LocalTrackRecord[];
   /** Status reported by everyone else over the data channel. */
   readonly peers: readonly PeerStatus[];
   readonly completedTracks: readonly LocalTrackRecord[];
@@ -74,6 +80,11 @@ export interface RecordingController {
   readonly stopRecording: () => Promise<void>;
   readonly downloadTrack: (trackId: string) => Promise<void>;
   readonly discardTrack: (trackId: string) => Promise<void>;
+  /** Re-run a stopped track's upload by hand, resuming or restarting as needed. */
+  readonly retryUpload: (trackId: string) => Promise<void>;
+  /** Adopt a pre-upload recording and send it to R2. */
+  readonly claimTrack: (trackId: string) => Promise<void>;
+  readonly busyTrackId: string | null;
   readonly refreshTracks: () => Promise<void>;
 }
 
@@ -118,6 +129,8 @@ export function useRecording(params: Params): RecordingController {
   const [busy, setBusy] = useState(false);
   const [peerMap, setPeerMap] = useState<Record<string, PeerStatus>>({});
   const [completedTracks, setCompletedTracks] = useState<readonly LocalTrackRecord[]>([]);
+  const [unclaimedTracks, setUnclaimedTracks] = useState<readonly LocalTrackRecord[]>([]);
+  const [busyTrackId, setBusyTrackId] = useState<string | null>(null);
   const [storage, setStorage] = useState<StorageEstimate | null>(null);
   const [persistentStorage, setPersistentStorage] = useState(false);
 
@@ -137,11 +150,13 @@ export function useRecording(params: Params): RecordingController {
   captureRef.current = capture;
 
   const refreshTracks = useCallback(async () => {
-    const [tracks, estimate] = await Promise.all([
+    const [tracks, unclaimed, estimate] = await Promise.all([
       findRecoverableTracks(recorderRef.current ? (trackIdRef.current ?? undefined) : undefined),
+      findUnclaimedTracks(),
       storageEstimate(),
     ]);
     setCompletedTracks(tracks);
+    setUnclaimedTracks(unclaimed);
     setStorage(estimate);
   }, []);
 
@@ -481,6 +496,46 @@ export function useRecording(params: Params): RecordingController {
     [refreshTracks],
   );
 
+  /**
+   * Run a stopped track's upload again, by hand.
+   *
+   * The uploader works out whether that means continuing from the last byte R2
+   * accepted or abandoning an upload that can never be completed and sending
+   * the recording again from the start. Either way the chunks on disk are
+   * untouched, so pressing this cannot lose anything.
+   */
+  const retryUpload = useCallback(
+    async (trackId: string) => {
+      setBusyTrackId(trackId);
+      try {
+        await uploadsRef.current?.retry(trackId);
+      } catch (cause) {
+        console.error('[recording] retry failed', cause);
+        setError(cause instanceof Error ? cause.message : 'Could not retry the upload');
+      } finally {
+        setBusyTrackId(null);
+        await refreshTracks();
+      }
+    },
+    [refreshTracks],
+  );
+
+  const claimTrack = useCallback(
+    async (trackId: string) => {
+      setBusyTrackId(trackId);
+      try {
+        await uploadsRef.current?.claim(trackId);
+      } catch (cause) {
+        console.error('[recording] upload of an older recording failed', cause);
+        setError(cause instanceof Error ? cause.message : 'Could not upload that recording');
+      } finally {
+        setBusyTrackId(null);
+        await refreshTracks();
+      }
+    },
+    [refreshTracks],
+  );
+
   // Never let someone close the tab on top of a live recording, or on chunks
   // they have not saved yet.
   useEffect(() => {
@@ -557,6 +612,7 @@ export function useRecording(params: Params): RecordingController {
     uploadState,
     safeToLeave,
     resumedTrackCount,
+    unclaimedTracks,
     peers,
     completedTracks,
     storage,
@@ -565,6 +621,9 @@ export function useRecording(params: Params): RecordingController {
     stopRecording,
     downloadTrack,
     discardTrack,
+    retryUpload,
+    claimTrack,
+    busyTrackId,
     refreshTracks,
   };
 }

@@ -242,7 +242,66 @@ export function LocalRecordingPanel({ controller }: { controller: RecordingContr
           <p>
             Found {controller.resumedTrackCount} recording
             {controller.resumedTrackCount === 1 ? '' : 's'} on this machine that had not finished
-            uploading, and picked up where it left off. Keep this tab open until it reaches 100%.
+            uploading, and picked up where {controller.resumedTrackCount === 1 ? 'it' : 'they'}{' '}
+            left off. Keep this tab open until the bars below reach 100%.
+          </p>
+        </Notice>
+      ) : null}
+
+      {controller.unclaimedTracks.length > 0 ? (
+        <Notice tone="warn" title="Older recordings are waiting for a decision">
+          <p>
+            {controller.unclaimedTracks.length} recording
+            {controller.unclaimedTracks.length === 1 ? '' : 's'} on this machine{' '}
+            {controller.unclaimedTracks.length === 1 ? 'was' : 'were'} made before uploading
+            existed, so {controller.unclaimedTracks.length === 1 ? 'it has' : 'they have'} never
+            been sent anywhere. Upload or discard{' '}
+            {controller.unclaimedTracks.length === 1 ? 'it' : 'them'} below — until you choose,{' '}
+            {controller.unclaimedTracks.length === 1 ? 'it is' : 'they are'} left out of the
+            automatic resume so {controller.unclaimedTracks.length === 1 ? 'it' : 'they'} cannot
+            make a healthy session look broken.
+          </p>
+          <ul className="space-y-2 pt-2">
+            {controller.unclaimedTracks.map((track) => (
+              <li
+                key={track.trackId}
+                className="rounded-lg border border-ink-700 bg-ink-800 p-3"
+              >
+                <p className="font-mono text-xs text-ink-200">
+                  {track.displayName} · {formatClock(track.startedAtEpoch)}
+                </p>
+                <p className="font-mono text-[11px] text-ink-400">
+                  {track.chunkCount} chunks · {formatBytes(track.bytes)} · {track.width}×
+                  {track.height} · session {track.sessionId}
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <Button
+                    variant="secondary"
+                    disabled={controller.busyTrackId === track.trackId}
+                    onClick={() => void controller.claimTrack(track.trackId)}
+                  >
+                    {controller.busyTrackId === track.trackId ? 'Uploading…' : 'Upload'}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    onClick={() => void controller.downloadTrack(track.trackId)}
+                  >
+                    Download
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    onClick={() => void controller.discardTrack(track.trackId)}
+                  >
+                    Discard
+                  </Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+          <p className="pt-1 text-xs opacity-80">
+            An old recording whose session has since been closed may be refused by the server. If
+            that happens, download it and discard it here — the file itself is still perfectly
+            good.
           </p>
         </Notice>
       ) : null}
@@ -327,18 +386,32 @@ export function LocalRecordingPanel({ controller }: { controller: RecordingContr
 
       {controller.uploadState === 'failed' ? (
         <Notice tone="error" title="Upload failed">
+          {controller.uploads
+            .filter((upload) => upload.state === 'failed' && upload.error)
+            .map((upload) => (
+              <p key={upload.trackId} className="font-mono text-[11px] break-words">
+                {upload.error}
+              </p>
+            ))}
           <p>
-            Your recording is still complete on this machine. Reload the page and it will resume
-            automatically; do not clear your browser data.
+            Your recording is still complete on this machine. Press Retry upload below, or reload
+            the page and it will resume on its own. Do not clear your browser data.
           </p>
         </Notice>
       ) : null}
 
       {!controller.persistentStorage ? (
-        <Notice tone="warn" title="Storage is not marked persistent">
+        <Notice tone="info" title="Storage is not marked persistent">
           <p>
-            Chrome has not granted persistent storage, so it could evict stored chunks under disk
-            pressure. Keep disk space free and save your track promptly after recording.
+            Expected on a site you have just opened. Chrome grants persistent storage silently
+            once a site is bookmarked, installed, or visited often, and refuses until then —
+            there is no prompt to accept.
+          </p>
+          <p className="text-xs opacity-80">
+            It only matters if Chrome runs short of disk, and even then it evicts the
+            least-recently-used site first. Chunks are uploaded continuously while you record, so
+            the window where eviction could cost anything is small. Bookmark this page if you want
+            it granted.
           </p>
         </Notice>
       ) : null}
@@ -409,10 +482,40 @@ export function LocalRecordingPanel({ controller }: { controller: RecordingContr
                         : UPLOAD_LABELS[track.uploadState]}
                     </span>{' '}
                     <span className="text-ink-400">
-                      {formatBytes(track.uploadedBytes)} / {formatBytes(track.bytes)}
+                      {formatBytes(track.uploadedBytes)} / {formatBytes(track.bytes)} ·{' '}
+                      {percent(track.uploadedBytes, track.bytes)}%
                     </span>
                   </p>
-                  <div className="mt-2 flex gap-2">
+                  {!track.uploadComplete ? (
+                    <ProgressBar
+                      value={percent(track.uploadedBytes, track.bytes)}
+                      tone={track.uploadState === 'failed' ? 'bad' : 'accent'}
+                    />
+                  ) : null}
+                  {track.uploadError ? (
+                    <p className="mt-1 font-mono text-[11px] break-words text-red-300">
+                      {track.uploadError}
+                    </p>
+                  ) : null}
+                  {track.uploadRestartRequired ? (
+                    <p className="mt-1 text-[11px] text-amber-300">
+                      This upload was written in uneven parts, which R2 will not accept. Retrying
+                      sends the recording again from the start.
+                    </p>
+                  ) : null}
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {!track.uploadComplete ? (
+                      <Button
+                        disabled={controller.busyTrackId === track.trackId}
+                        onClick={() => void controller.retryUpload(track.trackId)}
+                      >
+                        {controller.busyTrackId === track.trackId
+                          ? 'Uploading…'
+                          : track.uploadState === 'failed'
+                            ? 'Retry upload'
+                            : 'Finish upload'}
+                      </Button>
+                    ) : null}
                     <Button variant="secondary" onClick={() => void controller.downloadTrack(track.trackId)}>
                       Download
                     </Button>

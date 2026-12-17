@@ -76,6 +76,7 @@ export async function createOrGetTrack(
   input: CreateTrackInput,
   makeKey: (displayName: string) => string,
   beginUpload: (key: string) => Promise<string>,
+  options: { restart?: boolean; abortUpload?: (key: string, uploadId: string) => Promise<void> } = {},
 ): Promise<RecordingTrack> {
   const room = await requireParticipant(input.roomId, input.uid);
   const session = await loadSession(input.sessionId);
@@ -90,7 +91,23 @@ export async function createOrGetTrack(
     if (track.participantUid !== input.uid) {
       throw new ForbiddenError('That track belongs to another participant');
     }
-    if (track.uploadId) return track;
+    if (track.state === 'complete') {
+      throw new ForbiddenError('That track has already been uploaded');
+    }
+    if (track.uploadId && !options.restart) return track;
+
+    // A restart abandons the open upload before opening another, so its parts
+    // stop costing storage immediately rather than waiting a week for the
+    // bucket lifecycle rule. A failure here is not fatal: the lifecycle rule
+    // is the backstop, and refusing to restart would leave the participant
+    // with no way forward at all.
+    if (track.uploadId && options.abortUpload) {
+      await options
+        .abortUpload(track.r2Key, track.uploadId)
+        .catch((cause: unknown) =>
+          console.warn('[tracks] could not abort the previous upload', input.trackId, cause),
+        );
+    }
   }
 
   const participant = await adminDb()

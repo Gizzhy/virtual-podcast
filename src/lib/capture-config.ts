@@ -96,11 +96,20 @@ export interface LiveKitPublishSpec {
 
 export interface UploadSpec {
   /**
-   * Minimum bytes per S3/R2 multipart part. The hard protocol floor is 5 MiB
-   * for every part except the last; we use 8 MiB to cut the request count
-   * (and therefore Class A operations) roughly in half.
+   * Bytes per multipart part. EXACT, not a minimum.
+   *
+   * S3 only requires every part except the last to be at least 5 MiB. R2 also
+   * requires every part except the last to be exactly the same size, and only
+   * says so at CompleteMultipartUpload:
+   *
+   *     InvalidPart: All non-trailing parts must have the same length.
+   *
+   * So the recording is cut into fixed 8 MiB parts by byte offset, splitting
+   * chunks where needed, and only the final part may be short. 8 MiB rather
+   * than the 5 MiB floor halves the request count, and therefore the Class A
+   * operations we are billed for.
    */
-  readonly minPartBytes: number;
+  readonly partBytes: number;
   readonly maxPartRetries: number;
   readonly retryBaseDelayMs: number;
   readonly retryMaxDelayMs: number;
@@ -161,7 +170,7 @@ export const CAPTURE: CaptureConfig = {
     maxFramerate: 30,
   },
   upload: {
-    minPartBytes: 8 * 1024 * 1024,
+    partBytes: 8 * 1024 * 1024,
     maxPartRetries: 6,
     retryBaseDelayMs: 500,
     retryMaxDelayMs: 30_000,
