@@ -14,11 +14,12 @@
     "render": "tsx scripts/render.ts",
     "verify": "tsx scripts/verify-track.ts",
     "check:r2": "tsx scripts/check-r2.ts",
-    "test": "npm run test:slicing && npm run test:store && npm run test:sync && npm run test:render",
+    "test": "npm run test:slicing && npm run test:store && npm run test:sync && npm run test:media && npm run test:render",
     "test:all": "npm run test && npm run test:render:ffmpeg",
     "test:slicing": "tsx scripts/test-slicing.ts",
     "test:store": "tsx scripts/test-chunk-store.ts",
     "test:sync": "tsx scripts/test-sync.ts",
+    "test:media": "tsx scripts/test-media.ts",
     "test:render": "tsx scripts/test-render.ts",
     "test:render:ffmpeg": "tsx scripts/test-render-ffmpeg.ts"
   },

@@ -34,6 +34,7 @@ import {
   DEFAULT_LOUDNESS,
 } from '../src/lib/render/audio';
 import { parseDuration } from './lib/duration';
+import { resolveFfmpeg, HOMEBREW_FFMPEG } from './lib/ffmpeg-path';
 import {
   buildRenderPlan,
   defaultSampleStart,
@@ -41,7 +42,9 @@ import {
   parseNudge,
   resolveNudges,
   sliceRenderPlan,
+  trackIsQuiet,
   xstackLayout,
+  QUIET_TRACK_PEAK_DB,
   type ParticipantPlan,
   type Piece,
   type RenderPlan,
@@ -94,6 +97,7 @@ function track(partial: Partial<RecordingTrack> & { id: string }): RecordingTrac
     frameRate: 30,
     audioSampleRate: 48_000,
     audioChannelCount: 1,
+    micPeakDb: -9,
     r2Key: `sessions/session-1/${partial.id}.mkv`,
     uploadId: null,
     partsUploaded: 3,
@@ -795,6 +799,73 @@ function main(): void {
     check('grid: enhanced audio replaces the tiles\' own',
       enhanced.includes('a.enhanced.wav') && enhanced.includes('[2:a][3:a]amix'), '');
     check('grid: the mix gets its own normalisation', enhanced.includes('amix=inputs=2:duration=longest:normalize=0,loudnorm=I=-16'));
+  }
+
+  // ── Which ffmpeg ────────────────────────────────────────────────────────
+  {
+    // A shell with conda or another environment manager active can put a
+    // different, usually minimal, ffmpeg first on PATH. The symptom is a
+    // filter mysteriously missing, so the binary is chosen explicitly.
+    const fromEnv = resolveFfmpeg(null, { FFMPEG_PATH: '/bin/echo' });
+    check('ffmpeg: FFMPEG_PATH is used', fromEnv.ffmpeg === '/bin/echo' && fromEnv.reason === 'env');
+    check('ffmpeg: ffprobe is taken from the same directory, not PATH',
+      fromEnv.ffprobe === 'ffprobe' || fromEnv.ffprobe.startsWith('/bin/'), fromEnv.ffprobe);
+
+    const flagWins = resolveFfmpeg('/bin/echo', { FFMPEG_PATH: '/bin/cat' });
+    check('ffmpeg: the flag beats the environment', flagWins.reason === 'flag');
+
+    throws('ffmpeg: a bad flag is refused', () => resolveFfmpeg('/nope/ffmpeg'), /not an executable/);
+    throws(
+      'ffmpeg: a bad FFMPEG_PATH is refused',
+      () => resolveFfmpeg(null, { FFMPEG_PATH: '/nope/ffmpeg' }),
+      /not an executable/,
+    );
+
+    const fallback = resolveFfmpeg(null, {});
+    check('ffmpeg: falls back to Homebrew or PATH',
+      fallback.reason === 'homebrew' ? fallback.ffmpeg === HOMEBREW_FFMPEG : fallback.ffmpeg === 'ffmpeg',
+      `${fallback.ffmpeg} (${fallback.reason})`);
+  }
+
+  // ── Quiet tracks ────────────────────────────────────────────────────────
+  {
+    check('quiet: an unmeasured track is not accused', !trackIsQuiet(null));
+    check('quiet: a healthy level passes', !trackIsQuiet(-12));
+    check('quiet: the threshold itself passes', !trackIsQuiet(QUIET_TRACK_PEAK_DB));
+    check('quiet: below it is flagged', trackIsQuiet(QUIET_TRACK_PEAK_DB - 0.1));
+    // The level the real session recorded at.
+    check('quiet: a -42 dBFS track is flagged', trackIsQuiet(-42));
+
+    const result = plan(
+      [
+        track({ id: 't1', participantUid: 'uid-a', displayName: 'Alex', micPeakDb: -42 }),
+        track({ id: 't2', participantUid: 'uid-b', displayName: 'Sam', micPeakDb: -10 }),
+        track({ id: 't3', participantUid: 'uid-c', displayName: 'Robin', micPeakDb: null }),
+      ],
+      { t1: 600_000, t2: 600_000, t3: 600_000 },
+    );
+    check('quiet: the level reaches the plan', only(result, 'alex').micPeakDb === -42);
+    check('quiet: an unmeasured track stays null', only(result, 'robin').micPeakDb === null);
+
+    // Someone who fixed their input mid-session: the loudest of their
+    // segments is what counts, or a fixed track would still be flagged.
+    const fixed = plan(
+      [
+        track({ id: 's1', participantUid: 'uid-a', displayName: 'Alex', micPeakDb: -45 }),
+        track({
+          id: 's2',
+          participantUid: 'uid-a',
+          displayName: 'Alex',
+          segmentIndex: 1,
+          startedAtServer: ORIGIN + 320_000,
+          micPeakDb: -11,
+        }),
+      ],
+      { s1: 240_000, s2: 280_000 },
+    );
+    check('quiet: the loudest segment decides, so a fixed input is not flagged',
+      only(fixed, 'alex').micPeakDb === -11 && !trackIsQuiet(only(fixed, 'alex').micPeakDb),
+      String(only(fixed, 'alex').micPeakDb));
   }
 
   console.log(

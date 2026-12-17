@@ -215,6 +215,14 @@ async function main(): Promise<void> {
       uneven?.needsUploadChoice === false,
     );
     check('migration: its byte total matches the chunks', uneven?.bytes === 1_900);
+    // v4. "Never measured" must stay distinguishable from "measured as
+    // silent", or the render report would accuse every old track of being
+    // quiet.
+    check(
+      'migration: a track from before mic levels gets null, not a guessed number',
+      uneven?.micPeakDb === null,
+      String(uneven?.micPeakDb),
+    );
 
     const phase2 = await store.getTrack('phase2');
     check(
@@ -297,6 +305,7 @@ async function main(): Promise<void> {
       segmentEndedAtServer: null,
       clockOffsetMs: null,
       clockUncertaintyMs: null,
+      micPeakDb: -12.5,
       segmentIndex: null,
       audioChannelCount: 1,
       firstFrameAtEpoch: null,

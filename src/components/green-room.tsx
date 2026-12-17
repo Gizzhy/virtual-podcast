@@ -10,6 +10,7 @@ import {
 } from '@/lib/media/capture';
 import type { DeviceList } from '@/lib/media/capture';
 import { MicMeter } from './mic-meter';
+import type { MicLevel } from '@/hooks/use-mic-level';
 import { Button, Field, Notice, Panel, Select, Spinner, StatRow, TextInput } from './ui';
 
 export interface GreenRoomProps {
@@ -21,6 +22,7 @@ export interface GreenRoomProps {
   readonly captureError: CaptureError | null;
   readonly acquiring: boolean;
   readonly devices: DeviceList;
+  readonly micLevel: MicLevel;
   readonly videoDeviceId: string | undefined;
   readonly audioDeviceId: string | undefined;
   readonly onSelectVideo: (deviceId: string) => void;
@@ -43,6 +45,7 @@ export function GreenRoom(props: GreenRoomProps) {
     captureError,
     acquiring,
     devices,
+    micLevel,
     videoDeviceId,
     audioDeviceId,
     onSelectVideo,
@@ -190,7 +193,7 @@ export function GreenRoom(props: GreenRoomProps) {
               </Select>
             </Field>
 
-            <MicMeter track={capture?.audioTrack ?? null} />
+            <MicMeter level={micLevel} />
           </Panel>
 
           <Panel className="space-y-3">

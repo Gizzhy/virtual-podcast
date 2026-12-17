@@ -23,6 +23,7 @@ export interface CreateTrackInput {
   readonly frameRate: number;
   readonly audioSampleRate: number | null;
   readonly audioChannelCount: number | null;
+  readonly micPeakDb: number | null;
   /** Segment timing, converted client-side from the measured clock offset. */
   readonly startedAtServer: number | null;
   readonly firstFrameAtServer: number | null;
@@ -56,6 +57,7 @@ function asTrack(id: string, data: Record<string, unknown>): RecordingTrack {
     frameRate: num('frameRate'),
     audioSampleRate: nullableNum('audioSampleRate'),
     audioChannelCount: nullableNum('audioChannelCount'),
+    micPeakDb: nullableNum('micPeakDb'),
     r2Key: str('r2Key'),
     uploadId: typeof data.uploadId === 'string' ? data.uploadId : null,
     partsUploaded: num('partsUploaded'),
@@ -178,6 +180,7 @@ export async function createOrGetTrack(
     frameRate: input.frameRate,
     audioSampleRate: input.audioSampleRate,
     audioChannelCount: input.audioChannelCount,
+    micPeakDb: input.micPeakDb,
     r2Key,
     uploadId,
     partsUploaded: 0,

@@ -22,7 +22,7 @@ const DB_NAME = 'studio-recordings';
  * v3 split "when the session started" from "when this segment started", which
  * a crash made into two different things. See the upgrade functions.
  */
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 /**
  * A recording as this browser knows it.
@@ -45,6 +45,14 @@ export interface LocalTrackRecord {
   readonly frameRate: number;
   readonly audioSampleRate: number | null;
   readonly audioChannelCount: number | null;
+  /**
+   * Loudest sample the microphone produced during this session, in dBFS.
+   *
+   * Stored so the render report can say which tracks were recorded too quietly
+   * without having to measure every file. A real session came back around
+   * -50 LUFS and nothing recorded that it had happened.
+   */
+  readonly micPeakDb: number | null;
   /** Local wall clock when MediaRecorder.start() returned. */
   readonly startedAtEpoch: number;
   /**
@@ -288,6 +296,25 @@ async function migrateToByteOffsets(
   }
 }
 
+/**
+ * v4: tracks remember how loud their microphone was.
+ *
+ * Nothing measured it before, so existing tracks get null rather than a
+ * guessed number — "not measured" and "measured as silent" must not look the
+ * same to the render report.
+ */
+async function migrateToMicLevels(
+  transaction: IDBPTransaction<StudioDB, ArrayLike<StoreNames<StudioDB>>, 'versionchange'>,
+): Promise<void> {
+  const trackStore = transaction.objectStore('tracks');
+  const tracks = await trackStore.getAll();
+  for (const track of tracks) {
+    if (track.micPeakDb === undefined) {
+      await trackStore.put({ ...track, micPeakDb: null });
+    }
+  }
+}
+
 let dbPromise: Promise<IDBPDatabase<StudioDB>> | null = null;
 
 function db(): Promise<IDBPDatabase<StudioDB>> {
@@ -308,6 +335,10 @@ function db(): Promise<IDBPDatabase<StudioDB>> {
 
       if (oldVersion < 3) {
         await migrateToSegments(transaction);
+      }
+
+      if (oldVersion < 4) {
+        await migrateToMicLevels(transaction);
       }
     },
     blocked() {

@@ -15,6 +15,7 @@ import {
 import { useAuth } from '@/hooks/use-auth';
 import { useDevices } from '@/hooks/use-devices';
 import { useRecording } from '@/hooks/use-recording';
+import { useMicLevel } from '@/hooks/use-mic-level';
 import { unlockAudio } from '@/lib/audio/beep';
 import { useClockOffset } from '@/hooks/use-clock-offset';
 import { useStudioRoom } from '@/hooks/use-studio-room';
@@ -51,6 +52,12 @@ export function RoomClient({ roomId }: { roomId: string }) {
 
   const clock = useClockOffset();
 
+  // Measured here rather than inside the meter, so one AnalyserNode covers the
+  // green room AND the whole session. The peak it ends up with is what gets
+  // stored on the track, which is only worth anything if it kept listening
+  // after the person stopped looking at the meter.
+  const micLevel = useMicLevel(capture?.audioTrack ?? null);
+
   const recording = useRecording({
     room: studio.room,
     capture,
@@ -59,6 +66,7 @@ export function RoomClient({ roomId }: { roomId: string }) {
     displayName: sanitizeDisplayName(displayName) || 'Guest',
     isHost,
     clockOffset: clock.offset,
+    micPeakDb: micLevel.sessionPeakDb,
   });
 
   const captureRef = useRef<CaptureStream | null>(null);
@@ -284,6 +292,7 @@ export function RoomClient({ roomId }: { roomId: string }) {
       displayName={displayName}
       onDisplayNameChange={setDisplayName}
       capture={capture}
+      micLevel={micLevel}
       captureError={captureError}
       acquiring={acquiring}
       devices={devices}

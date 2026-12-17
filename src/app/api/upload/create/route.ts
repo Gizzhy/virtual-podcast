@@ -60,6 +60,7 @@ export async function POST(request: Request) {
         frameRate: requireNumber(body, 'frameRate'),
         audioSampleRate: optionalNumber(body, 'audioSampleRate'),
         audioChannelCount: optionalNumber(body, 'audioChannelCount'),
+        micPeakDb: optionalNumber(body, 'micPeakDb'),
         // Segment timing, measured on the participant's machine against
         // /api/time. The server cannot derive these itself: the upload opens
         // seconds after recording began, and after a resumed crash it may open

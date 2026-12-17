@@ -55,6 +55,8 @@
  *   --corner-radius <px>   tile corner radius (default 24).
  *   --labels               draw each person's name on their tile.
  *   --label-font <path>    a TrueType font for the labels.
+ *   --ffmpeg <path>        which ffmpeg to run. Also FFMPEG_PATH. Defaults to
+ *                          Homebrew's if it is there, else whatever is on PATH.
  *
  * Per-person tracks keep each person's own recorded resolution -- 720p stays
  * 720p. --height and --fps shape final.mp4, which has to fit everybody into
@@ -85,6 +87,7 @@ loadEnvLocal();
 import { FfmpegMissingError, probe } from './lib/ffprobe';
 import { runFfmpeg, runFfmpegCapture } from './lib/ffmpeg';
 import { parseDuration } from './lib/duration';
+import { ffmpegBinary, resolveFfmpeg, useFfmpeg } from './lib/ffmpeg-path';
 import { r2Bucket, r2Client } from '../src/lib/r2';
 import { loadSession } from '../src/lib/firebase/sessions-admin';
 import { listSessionTracks } from '../src/lib/firebase/tracks-admin';
@@ -94,6 +97,8 @@ import {
   defaultSampleStart,
   resolveNudges,
   sliceRenderPlan,
+  trackIsQuiet,
+  QUIET_TRACK_PEAK_DB,
   type ParticipantPlan,
   type RenderPlan,
 } from '../src/lib/render/plan';
@@ -154,6 +159,7 @@ interface Options {
   readonly cornerRadius: number;
   readonly labels: boolean;
   readonly labelFont: string | null;
+  readonly ffmpegPath: string | null;
   readonly tracksOnly: boolean;
   readonly purge: boolean;
   readonly assumeYes: boolean;
@@ -181,6 +187,7 @@ function parseArgs(argv: readonly string[]): Options {
   let cornerRadius = 24;
   let labels = false;
   let labelFont: string | null = null;
+  let ffmpegPath: string | null = null;
   let tracksOnly = false;
   let purge = false;
   let assumeYes = false;
@@ -264,6 +271,10 @@ function parseArgs(argv: readonly string[]): Options {
         break;
       case '--labels':
         labels = true;
+        break;
+      case '--ffmpeg':
+        ffmpegPath = next(index, arg);
+        index += 1;
         break;
       case '--label-font':
         labelFont = next(index, arg);
@@ -351,6 +362,7 @@ function parseArgs(argv: readonly string[]): Options {
     cornerRadius,
     labels,
     labelFont,
+    ffmpegPath,
     tracksOnly,
     purge,
     assumeYes,
@@ -453,9 +465,49 @@ async function resolveLabelFont(explicit: string | null): Promise<LabelStyle> {
   );
 }
 
+/**
+ * A one-line summary of what this build can do.
+ *
+ * Printed every run because the three optional features here all depend on how
+ * ffmpeg was compiled, and "which ffmpeg am I actually running" is the first
+ * question when one of them is missing.
+ */
+async function describeFfmpeg(): Promise<string> {
+  let version = 'unknown version';
+  let filters = '';
+  try {
+    version = (await ffmpegVersion()).split('\n')[0]?.replace(/^ffmpeg version /, '') ?? version;
+    filters = await ffmpegFilters();
+  } catch (cause) {
+    return cause instanceof Error ? cause.message : String(cause);
+  }
+  const has = (name: string): string => (filters.includes(` ${name} `) ? name : `no ${name}`);
+  return `${version.split(' ')[0]} · ${has('drawtext')} · ${has('arnndn')} · ${has('loudnorm')}`;
+}
+
+function ffmpegVersion(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(ffmpegBinary(), ['-hide_banner', '-version']);
+    let stdout = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.on('error', (cause: NodeJS.ErrnoException) => {
+      reject(
+        cause.code === 'ENOENT'
+          ? new FfmpegMissingError(
+              `${ffmpegBinary()} could not be run. Install ffmpeg, or point at one with --ffmpeg.`,
+            )
+          : cause,
+      );
+    });
+    child.on('close', () => resolve(stdout));
+  });
+}
+
 function ffmpegFilters(): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn('ffmpeg', ['-hide_banner', '-filters']);
+    const child = spawn(ffmpegBinary(), ['-hide_banner', '-filters']);
     let stdout = '';
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString();
@@ -512,7 +564,7 @@ async function hardwareEncoderUsable(): Promise<{ usable: boolean; reason: strin
 
 function ffmpegEncoders(): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn('ffmpeg', ['-hide_banner', '-encoders']);
+    const child = spawn(ffmpegBinary(), ['-hide_banner', '-encoders']);
     let stdout = '';
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString();
@@ -696,6 +748,17 @@ function buildReport(
         `${segments.length} segment(s)` +
         (canvas ? ` · track rendered at ${canvas.width}x${canvas.height}` : ''),
     );
+    if (participant.micPeakDb === null) {
+      lines.push('  microphone level: not measured (recorded before levels were tracked)');
+    } else if (trackIsQuiet(participant.micPeakDb)) {
+      lines.push(
+        `  *** QUIET TRACK: microphone peaked at ${participant.micPeakDb.toFixed(1)} dBFS, ` +
+          `below ${QUIET_TRACK_PEAK_DB}. Reaching the loudness target means amplifying ` +
+          'the room along with the voice.',
+      );
+    } else {
+      lines.push(`  microphone peaked at ${participant.micPeakDb.toFixed(1)} dBFS`);
+    }
     lines.push(
       `  clock uncertainty +/-${participant.uncertaintyMs}ms` +
         (participant.nudgeMs !== 0
@@ -797,6 +860,18 @@ async function purgeSession(sessionId: string, assumeYes: boolean): Promise<void
 
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2));
+
+  // Before any other ffmpeg call. A shell with conda or another environment
+  // manager active can put a different, usually minimal, ffmpeg first on PATH,
+  // and the symptom is a filter mysteriously missing rather than anything that
+  // names the binary. So it is chosen explicitly and printed.
+  const chosen = resolveFfmpeg(options.ffmpegPath);
+  useFfmpeg(chosen);
+  const capabilities = await describeFfmpeg();
+  console.log(
+    `${DIM}ffmpeg: ${chosen.ffmpeg} (${chosen.reason})${RESET}\n` +
+      `${DIM}        ${capabilities}${RESET}`,
+  );
   requireEnv([
     'R2_ACCOUNT_ID',
     'R2_ACCESS_KEY_ID',

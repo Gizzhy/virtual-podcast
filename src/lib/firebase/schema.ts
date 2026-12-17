@@ -109,6 +109,7 @@ export function asRecordingTrack(id: string, data: Record<string, unknown>): Rec
     frameRate: num('frameRate'),
     audioSampleRate: nullableNum('audioSampleRate'),
     audioChannelCount: nullableNum('audioChannelCount'),
+    micPeakDb: nullableNum('micPeakDb'),
     r2Key: str('r2Key'),
     uploadId: typeof data.uploadId === 'string' ? data.uploadId : null,
     partsUploaded: num('partsUploaded'),

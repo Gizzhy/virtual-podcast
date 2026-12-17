@@ -58,6 +58,12 @@ export interface ParticipantPlan {
   readonly fragmented: boolean;
   readonly uncertaintyMs: number;
   readonly dropped: readonly DroppedSegment[];
+  /**
+   * Loudest sample this person's microphone produced, in dBFS, across their
+   * segments. Null when nobody measured it, which reads differently from
+   * "measured and quiet" and must stay distinguishable.
+   */
+  readonly micPeakDb: number | null;
 }
 
 export interface RenderPlan {
@@ -191,6 +197,10 @@ function planParticipant(
     cursorMs += durationMs;
   }
 
+  const micPeaks = participant.segments
+    .map((segment) => segment.track.micPeakDb)
+    .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+
   return {
     participantUid: participant.participantUid,
     displayName: participant.displayName,
@@ -199,6 +209,9 @@ function planParticipant(
     pieces,
     recordedMs,
     blackMs,
+    // The loudest across their segments: a quiet first segment followed by a
+    // fixed one should not be reported as a quiet track.
+    micPeakDb: micPeaks.length > 0 ? Math.max(...micPeaks) : null,
     fragmented: participant.segments.filter((segment) => !segment.unusable).length > 1,
     uncertaintyMs: participant.uncertaintyMs,
     dropped,
@@ -247,6 +260,7 @@ export function buildRenderPlan(
       pieces,
       recordedMs: draft.recordedMs,
       blackMs,
+      micPeakDb: draft.micPeakDb,
       fragmented: draft.fragmented,
       uncertaintyMs: draft.uncertaintyMs,
       dropped: draft.dropped,
@@ -382,4 +396,16 @@ export function sliceRenderPlan(plan: RenderPlan, startMs: number, durationMs: n
 export function defaultSampleStart(durationMs: number, sampleMs: number): number {
   const third = Math.floor(durationMs / 3);
   return Math.max(0, Math.min(third, Math.max(0, durationMs - sampleMs)));
+}
+
+/**
+ * Was this track recorded too quietly to be used without heavy gain?
+ *
+ * The threshold matches the green room's warning, so a track that was flagged
+ * before recording is flagged again afterwards rather than quietly passing.
+ */
+export const QUIET_TRACK_PEAK_DB = -30;
+
+export function trackIsQuiet(micPeakDb: number | null): boolean {
+  return micPeakDb !== null && micPeakDb < QUIET_TRACK_PEAK_DB;
 }

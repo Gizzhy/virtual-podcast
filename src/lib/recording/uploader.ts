@@ -300,6 +300,7 @@ export class TrackUploader {
         frameRate: record.frameRate,
         audioSampleRate: record.audioSampleRate,
         audioChannelCount: record.audioChannelCount,
+        micPeakDb: record.micPeakDb,
         startedAtServer: record.segmentStartedAtServer,
         firstFrameAtServer: record.segmentFirstFrameAtServer,
         clockOffsetMs: record.clockOffsetMs,

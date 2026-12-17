@@ -27,6 +27,8 @@ export interface RecorderIdentity {
    * think the segment started but how confident that estimate was.
    */
   readonly clockOffset: ClockOffset | null;
+  /** Loudest sample the microphone produced, in dBFS. Null if unmeasured. */
+  readonly micPeakDb: number | null;
 }
 
 export interface RecorderEvents {
@@ -143,6 +145,7 @@ export class TrackRecorder {
       frameRate: this.capture.report.frameRate,
       audioSampleRate: this.capture.report.audioSampleRate,
       audioChannelCount: this.capture.report.audioChannelCount,
+      micPeakDb: this.identity.micPeakDb,
       startedAtEpoch: Date.now(),
       sessionStartedAtServer: this.identity.sessionStartedAtServer,
       segmentStartedAtServer: null,

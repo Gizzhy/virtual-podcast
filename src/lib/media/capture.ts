@@ -8,6 +8,7 @@ import {
 import { checkCapabilities } from '@/lib/capability';
 import { selectRecordingMime } from '@/lib/mime';
 import type { CaptureReport } from '@/types';
+import { headsetWarning, looksLikeHeadsetMic } from './microphone';
 
 export interface CaptureStream {
   readonly stream: MediaStream;
@@ -112,6 +113,7 @@ export function buildCaptureReport(
     frameRate: Math.round(frameRate * 100) / 100,
     audioSampleRate: audio.sampleRate ?? null,
     audioChannelCount: audio.channelCount ?? null,
+    audioDeviceLabel: audioTrack.label || null,
     echoCancellation: audio.echoCancellation ?? null,
     noiseSuppression: audio.noiseSuppression ?? null,
     autoGainControl: audio.autoGainControl ?? null,
@@ -187,10 +189,18 @@ export function describeCaptureNotes(report: CaptureReport): CaptureNote[] {
     });
   }
 
+  // Before the sample-rate note, because when a headset is the cause this is
+  // the explanation and the other note is only a symptom of it.
+  const headset = looksLikeHeadsetMic(report.audioDeviceLabel, report.audioSampleRate);
+  if (headset) {
+    notes.push({ tone: 'warn', ...headsetWarning(headset) });
+  }
+
   if (report.audioSampleRate !== null && report.audioSampleRate !== audio.sampleRate) {
     notes.push({
       tone: 'warn',
       text: `Microphone is running at ${report.audioSampleRate} Hz, not ${audio.sampleRate} Hz.`,
+      ...(headset ? { remedy: 'Choosing a non-Bluetooth microphone fixes this too.' } : {}),
     });
   }
 

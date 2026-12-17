@@ -103,6 +103,8 @@ interface Params {
   readonly isHost: boolean;
   /** Measured offset against /api/time; null until the first measurement lands. */
   readonly clockOffset: ClockOffset | null;
+  /** Loudest sample the microphone has produced so far, in dBFS. */
+  readonly micPeakDb: number;
 }
 
 /**
@@ -123,6 +125,10 @@ interface Params {
  */
 export function useRecording(params: Params): RecordingController {
   const { room, capture, roomId, participantUid, displayName, isHost, clockOffset } = params;
+  // In a ref because the meter updates every animation frame; reading it only
+  // when a recording starts keeps that out of the render path entirely.
+  const micPeakDbRef = useRef(params.micPeakDb);
+  micPeakDbRef.current = params.micPeakDb;
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [startedAtServer, setStartedAtServer] = useState<number | null>(null);
@@ -372,6 +378,7 @@ export function useRecording(params: Params): RecordingController {
             displayName,
             sessionStartedAtServer: nextStartedAtServer,
             clockOffset: clockOffsetRef.current,
+            micPeakDb: Number.isFinite(micPeakDbRef.current) ? micPeakDbRef.current : null,
           },
           {
             onState: setLocalState,

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { FfmpegMissingError } from './ffprobe';
+import { ffmpegBinary } from './ffmpeg-path';
 
 export interface FfmpegOptions {
   /** Printed before the run, so a long render says what it is doing. */
@@ -17,7 +18,7 @@ export interface FfmpegOptions {
  */
 export function runFfmpeg(args: readonly string[], options: FfmpegOptions = {}): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', ...args], {
+    const child = spawn(ffmpegBinary(), ['-hide_banner', '-nostdin', ...args], {
       stdio: ['ignore', 'ignore', options.verbose ? 'inherit' : 'pipe'],
     });
 
@@ -68,7 +69,7 @@ export function runFfmpegCapture(
   options: FfmpegOptions = {},
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', ...args], {
+    const child = spawn(ffmpegBinary(), ['-hide_banner', '-nostdin', ...args], {
       stdio: ['ignore', 'ignore', 'pipe'],
     });
 

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { CAPTURE } from '@/lib/capture-config';
+import { assessMicLevel, MIC_LEVELS, type MicAssessment } from '@/lib/media/microphone';
 
 export interface MicLevel {
   /** 0..1, perceptual-ish (RMS mapped from dBFS). */
@@ -12,10 +13,26 @@ export interface MicLevel {
   readonly hasSignal: boolean;
   /** True when recent samples are at or above 0 dBFS. */
   readonly clipping: boolean;
+  /** Loudest sample since this microphone was opened, in dBFS. */
+  readonly sessionPeakDb: number;
+  /** Milliseconds of audio above the signal floor. */
+  readonly speechMs: number;
+  /** What to tell the person about all that. */
+  readonly assessment: MicAssessment;
 }
 
 const FLOOR_DB = -60;
 const PEAK_DECAY_PER_SECOND = 0.6;
+
+const SILENT: MicLevel = {
+  level: 0,
+  peak: 0,
+  hasSignal: false,
+  clipping: false,
+  sessionPeakDb: FLOOR_DB,
+  speechMs: 0,
+  assessment: assessMicLevel({ sessionPeakDb: FLOOR_DB, speechMs: 0, clipping: false }),
+};
 
 /**
  * Mic level meter driven by an AnalyserNode on a dedicated AudioContext.
@@ -26,18 +43,13 @@ const PEAK_DECAY_PER_SECOND = 0.6;
  * they have to fix themselves at the interface.
  */
 export function useMicLevel(track: MediaStreamTrack | null): MicLevel {
-  const [state, setState] = useState<MicLevel>({
-    level: 0,
-    peak: 0,
-    hasSignal: false,
-    clipping: false,
-  });
+  const [state, setState] = useState<MicLevel>(SILENT);
   const peakRef = useRef(0);
 
   useEffect(() => {
     if (!track) {
       peakRef.current = 0;
-      setState({ level: 0, peak: 0, hasSignal: false, clipping: false });
+      setState(SILENT);
       return;
     }
 
@@ -52,6 +64,11 @@ export function useMicLevel(track: MediaStreamTrack | null): MicLevel {
     let frame = 0;
     let lastAt = performance.now();
     let seenSignal = false;
+    // Never decays. A rolling peak dips in every pause, so a verdict built on
+    // one would flicker between "fine" and "too quiet" while somebody breathes.
+    let sessionPeakDb = FLOOR_DB;
+    let speechMs = 0;
+    let clippedEver = false;
 
     const tick = () => {
       frame = requestAnimationFrame(tick);
@@ -75,6 +92,13 @@ export function useMicLevel(track: MediaStreamTrack | null): MicLevel {
       lastAt = now;
       peakRef.current = Math.max(level, peakRef.current - PEAK_DECAY_PER_SECOND * elapsed);
 
+      // The sample peak, not the RMS: it is what decides headroom, and it is
+      // what the recording will be judged on later.
+      const peakDb = absPeak > 0 ? 20 * Math.log10(absPeak) : FLOOR_DB;
+      if (peakDb > sessionPeakDb) sessionPeakDb = peakDb;
+      if (peakDb > MIC_LEVELS.signalFloorDb) speechMs += elapsed * 1_000;
+      if (absPeak >= 0.999) clippedEver = true;
+
       if (level > 0.08) seenSignal = true;
 
       setState({
@@ -82,6 +106,9 @@ export function useMicLevel(track: MediaStreamTrack | null): MicLevel {
         peak: Math.max(0, peakRef.current),
         hasSignal: seenSignal,
         clipping: absPeak >= 0.999,
+        sessionPeakDb,
+        speechMs,
+        assessment: assessMicLevel({ sessionPeakDb, speechMs, clipping: clippedEver }),
       });
     };
 

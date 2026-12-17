@@ -89,6 +89,7 @@ function track(partial: Partial<RecordingTrack> & { id: string }): RecordingTrac
     frameRate: 30,
     audioSampleRate: 48_000,
     audioChannelCount: 1,
+    micPeakDb: -9,
     r2Key: `sessions/session-1/${partial.id}.mkv`,
     uploadId: null,
     partsUploaded: 1,

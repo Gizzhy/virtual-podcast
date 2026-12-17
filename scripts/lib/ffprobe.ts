@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { ffprobeBinary } from './ffmpeg-path';
 
 export interface ProbeStream {
   readonly codec_type?: string;
@@ -55,7 +56,7 @@ function run(command: string, args: readonly string[]): Promise<string> {
 }
 
 export async function probe(file: string): Promise<ProbeResult> {
-  const output = await run('ffprobe', [
+  const output = await run(ffprobeBinary(), [
     '-v',
     'error',
     '-show_streams',
@@ -150,7 +151,7 @@ export function summarizeFrames(lines: Iterable<string>): FrameSummary {
 
 /** Stream every video frame's size and timestamp through summarizeFrames. */
 export async function probeFrames(file: string): Promise<FrameSummary> {
-  const child = spawn('ffprobe', [
+  const child = spawn(ffprobeBinary(), [
     '-v',
     'error',
     '-select_streams',

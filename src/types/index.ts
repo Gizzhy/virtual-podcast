@@ -27,6 +27,8 @@ export interface CaptureReport {
   readonly frameRate: number;
   readonly audioSampleRate: number | null;
   readonly audioChannelCount: number | null;
+  /** The microphone's own name, for spotting a Bluetooth headset. */
+  readonly audioDeviceLabel: string | null;
   readonly echoCancellation: boolean | null;
   readonly noiseSuppression: boolean | null;
   readonly autoGainControl: boolean | null;
@@ -109,6 +111,13 @@ export interface RecordingTrack {
   readonly frameRate: number;
   readonly audioSampleRate: number | null;
   readonly audioChannelCount: number | null;
+  /**
+   * Loudest sample this participant's microphone produced, in dBFS.
+   *
+   * Measured in the browser across the whole session. Null means nobody
+   * measured it, which must not read the same as "measured and silent".
+   */
+  readonly micPeakDb: number | null;
   readonly r2Key: string;
   readonly uploadId: string | null;
   readonly partsUploaded: number;
