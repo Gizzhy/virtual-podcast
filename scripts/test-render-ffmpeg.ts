@@ -33,6 +33,7 @@ import {
   participantArgs,
   remuxArgs,
   roundedMaskArgs,
+  tileRects,
   videoEncoderArgs,
   HARDWARE_ENCODER,
   type GridTile,
@@ -40,11 +41,14 @@ import {
   type RenderGeometry,
 } from '../src/lib/render/commands';
 import {
+  decideGain,
   enhanceStages,
   measurementIsUsable,
   mixNormalizeStages,
   parseLoudnormJson,
+  speechReport,
   DEFAULT_LOUDNESS,
+  SPEECH_GATE,
 } from '../src/lib/render/audio';
 import { sliceRenderPlan } from '../src/lib/render/plan';
 import { renderLabelPng } from './lib/label-png';
@@ -582,6 +586,131 @@ async function main(): Promise<void> {
         loudness === null ? 'unmeasurable' : `${loudness} LUFS`,
       );
 
+      // ── Room noise must not be lifted to a speech target ────────────────
+      //
+      // The failure this guards against: a participant who barely speaks is
+      // mostly room noise, loudnorm raises whatever it is given to the
+      // target, and they arrive in the mix as a wall of amplified hiss
+      // louder than the people who actually spoke.
+      {
+        const noiseRaw = path.join(outDir, 'noise.wav');
+        await runFfmpeg(
+          ['-f', 'lavfi', '-i', 'anoisesrc=d=20:c=pink:a=0.004:r=48000',
+           '-ac', '1', '-c:a', 'pcm_s16le', '-y', noiseRaw],
+          { label: 'room noise' },
+        );
+        const noiseBefore = await measureLoudness(noiseRaw);
+        check('noise: the test signal really is near-silent room tone',
+          noiseBefore !== null && noiseBefore < -45, `${noiseBefore} LUFS`);
+
+        const noiseStderr = await ffmpegStderr(enhancePassArgs(
+          noiseRaw,
+          enhanceStages({
+            level: 'light', denoiser: { kind: 'afftdn' }, measuring: true, gateToSpeech: true,
+          }),
+          null,
+        ));
+        const speech = speechReport(noiseStderr, 20);
+        const decision = decideGain(DEFAULT_LOUDNESS, parseLoudnormJson(noiseStderr));
+        check('noise: the gate finds no speech in it',
+          speech.speechSeconds === 0, `${speech.speechSeconds}s`);
+        check('noise: so it is marked as a track not to normalise',
+          decision.verdict === 'no-speech', decision.verdict);
+
+        const noiseOut = path.join(outDir, 'noise.enhanced.wav');
+        await runFfmpeg(
+          enhancePassArgs(
+            noiseRaw,
+            enhanceStages({
+              level: 'light',
+              denoiser: { kind: 'afftdn' },
+              measured: decision.measured,
+              skipLoudness: decision.verdict === 'no-speech',
+            }),
+            noiseOut,
+          ),
+          { label: 'enhancing room noise' },
+        );
+        const noiseAfter = await measureLoudness(noiseOut);
+
+        // The assertion that matters.
+        check(
+          'noise: a track of only room noise does NOT come out at -16 LUFS',
+          noiseAfter !== null && noiseAfter < -40,
+          `${noiseBefore} -> ${noiseAfter} LUFS`,
+        );
+        check(
+          'noise: it is left near where it was recorded',
+          noiseAfter !== null && noiseBefore !== null && Math.abs(noiseAfter - noiseBefore) < 12,
+          `moved ${noiseAfter !== null && noiseBefore !== null
+            ? (noiseAfter - noiseBefore).toFixed(1) : '?'} dB`,
+        );
+      }
+
+      // ── The cap, applied by real loudnorm ───────────────────────────────
+      //
+      // The cap works by lying to loudnorm about measured_I: its linear gain
+      // is (target - measured_I), so a measured_I of (target - cap) should
+      // produce exactly the cap. That is an assumption about another
+      // program's arithmetic, so it is worth proving rather than believing.
+      {
+        const loudRaw = path.join(outDir, 'cap-source.wav');
+        await runFfmpeg(
+          ['-f', 'lavfi', '-i', 'sine=f=1000:d=10:r=48000,volume=-40dB',
+           '-ac', '1', '-c:a', 'pcm_s16le', '-y', loudRaw],
+          { label: 'cap source' },
+        );
+        const before = await measureLoudness(loudRaw);
+        if (before === null) throw new Error('could not measure the cap source');
+
+        // What the track really measures, pretending it is all speech.
+        const honest = {
+          inputI: before,
+          inputTp: before + 3,
+          inputLra: 0,
+          inputThresh: before - 10,
+          targetOffset: 0,
+        };
+        const uncapped = DEFAULT_LOUDNESS.i - before;
+        check('cap: the source needs more lift than the cap allows',
+          uncapped > SPEECH_GATE.maxGainDb, `wants +${uncapped.toFixed(1)} dB`);
+
+        const decision = decideGain(DEFAULT_LOUDNESS, honest);
+        check('cap: so the decision caps it', decision.verdict === 'capped');
+
+        const capped = path.join(outDir, 'cap-applied.wav');
+        await runFfmpeg(
+          enhancePassArgs(
+            loudRaw,
+            // level 'off' would skip the chain entirely, so the loudness
+            // stage is exercised on its own with no denoiser or compressor
+            // moving the level underneath it.
+            enhanceStages({
+              level: 'light',
+              denoiser: { kind: 'none' },
+              highPassHz: 20,
+              fixedGainDb: decision.gainDb,
+            }),
+            capped,
+          ),
+          { label: 'applying the cap' },
+        );
+        const after = await measureLoudness(capped);
+        const moved = after === null ? 0 : after - before;
+
+        check(
+          'cap: the track is lifted by the cap, not by the gain it asked for',
+          Math.abs(moved - SPEECH_GATE.maxGainDb) <= 4,
+          `${before} -> ${after} LUFS (moved +${moved.toFixed(1)} dB, cap ` +
+            `${SPEECH_GATE.maxGainDb}, uncapped would be +${uncapped.toFixed(1)})`,
+        );
+        check(
+          'cap: so a track that cannot afford the target does not reach it',
+          after !== null && after < DEFAULT_LOUDNESS.i - 5,
+          `${after} LUFS vs target ${DEFAULT_LOUDNESS.i}`,
+        );
+      }
+
       // The raw file must be exactly as it was.
       const rawAfter = await probe(rawWav);
       check(
@@ -710,7 +839,7 @@ async function main(): Promise<void> {
       await runFfmpeg(
         gridArgs(tiles, plan.durationMs, framed, GEOMETRY, {
           style: { background: '#ff00ff', cellPadding: 24, cornerRadius: 40 },
-          maskPath,
+          maskPaths: [maskPath, maskPath],
         }),
         { label: 'framed grid' },
       );
@@ -736,6 +865,69 @@ async function main(): Promise<void> {
       check('background: tiles keep their straight edges', !near(tileEdge, MAGENTA, 60),
         `rgb(${tileEdge.join(',')})`);
 
+      // ── fill and fit ────────────────────────────────────────────────────
+      //
+      // The sources here are 16:9 and the cells are 8:9, so this is the real
+      // case: two widescreen tracks that cannot tile a widescreen frame.
+      {
+        const sized = tiles.map((tile) => ({ ...tile, width: 1280, height: 720 }));
+
+        const filled = path.join(outDir, 'final-fill.mp4');
+        await runFfmpeg(
+          gridArgs(sized, plan.durationMs, filled, GEOMETRY, { fit: 'fill' }),
+          { label: 'fill grid' },
+        );
+        // Top-left of the first cell. Under fill there is picture there.
+        const fillTop = await pixelAt(filled, 20, 20, 2);
+        check('fill: the top of a cell is picture, not a bar',
+          Math.max(...fillTop) > 24, `rgb(${fillTop.join(',')})`);
+
+        const fitted = path.join(outDir, 'final-fit.mp4');
+        await runFfmpeg(
+          gridArgs(sized, plan.durationMs, fitted, GEOMETRY, { fit: 'fit' }),
+          { label: 'fit grid' },
+        );
+        const fitTop = await pixelAt(fitted, 20, 20, 2);
+        const frame = [0x10, 0x10, 0x14];
+        check('fit: the same spot is a bar',
+          near(fitTop, frame, 24), `rgb(${fitTop.join(',')})`);
+        check('fit: and the bar is the frame colour, not black',
+          fitTop.some((channel) => channel > 6), `rgb(${fitTop.join(',')})`);
+
+        // Middle of the frame is picture either way.
+        const fitMiddle = await pixelAt(fitted, 480, 540, 2);
+        check('fit: the picture itself is still there',
+          !near(fitMiddle, frame, 20), `rgb(${fitMiddle.join(',')})`);
+
+        // With a background, a letterboxed tile must let the backdrop show
+        // around it rather than hide it behind a rectangle of flat colour.
+        const rects = tileRects(sized, GEOMETRY, 24, 'fit');
+        const rect = rects[0];
+        if (!rect) throw new Error('no fit rect');
+        const fitMasks: string[] = [];
+        for (const r of rects) {
+          const file = path.join(outDir, `fit-mask-${r.width}x${r.height}.png`);
+          await runFfmpeg(roundedMaskArgs(r.width, r.height, 40, file), { label: 'fit mask' });
+          fitMasks.push(file);
+        }
+        const fitFramed = path.join(outDir, 'final-fit-bg.mp4');
+        await runFfmpeg(
+          gridArgs(sized, plan.durationMs, fitFramed, GEOMETRY, {
+            fit: 'fit',
+            style: { background: '#ff00ff', cellPadding: 24, cornerRadius: 40 },
+            maskPaths: fitMasks,
+          }),
+          { label: 'fit grid on a background' },
+        );
+        // Above the fitted tile: backdrop, not a black bar.
+        const aboveTile = await pixelAt(fitFramed, rect.x + 100, Math.max(0, rect.y - 20), 2);
+        check('fit: with a background, the backdrop shows above the picture',
+          near(aboveTile, MAGENTA, 24), `rgb(${aboveTile.join(',')})`);
+        const insideTile = await pixelAt(fitFramed, rect.x + 100, rect.y + Math.floor(rect.height / 2), 2);
+        check('fit: and the picture is not tinted by it',
+          !near(insideTile, MAGENTA, 60), `rgb(${insideTile.join(',')})`);
+      }
+
       // ── Labels, drawn here and overlaid ─────────────────────────────────
       //
       // The whole point of drawing these in Node is that they work on an
@@ -759,7 +951,7 @@ async function main(): Promise<void> {
       const labelled = path.join(outDir, 'final-labelled.mp4');
       const labelArgs = gridArgs(tiles, plan.durationMs, labelled, GEOMETRY, {
         style: { background: '#ff00ff', cellPadding: 24, cornerRadius: 40 },
-        maskPath,
+        maskPaths: [maskPath, maskPath],
         labels: { engine: 'image', images, inset: appearance.inset },
       });
       check('labels: the command never mentions drawtext',

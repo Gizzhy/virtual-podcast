@@ -53,6 +53,10 @@
  *                          and rounded corners.
  *   --cell-padding <px>    gap around each tile (default 24).
  *   --corner-radius <px>   tile corner radius (default 24).
+ *   --layout fill|fit      crop tiles to fill their cell (default), or
+ *                          letterbox them whole against the background.
+ *   --max-gain <db>        ceiling on the lift the enhancer may apply (20).
+ *   --speech-gate <db>     what counts as speech, in dBFS (-40).
  *   --labels               draw each person's name on their tile.
  *   --labels-engine <e>    image (default, works anywhere) or drawtext.
  *   --label-font <path>    a font for the labels; defaults to the bundled one.
@@ -107,6 +111,8 @@ import {
 } from '../src/lib/render/plan';
 import {
   cellBoxes,
+  tileRects,
+  DEFAULT_TILE_FIT,
   enhancePassArgs,
   gridArgs,
   isHexColour,
@@ -120,19 +126,25 @@ import {
   type GridOptions,
   type GridTile,
   type LabelStyle,
+  type TileFit,
   type ParticipantOutputs,
   type RenderGeometry,
 } from '../src/lib/render/commands';
 import {
+  decideGain,
   enhanceStages,
   isEnhanceLevel,
   measurementIsUsable,
   mixNormalizeStages,
   parseLoudnormJson,
+  speechReport,
   DEFAULT_LOUDNESS,
   ENHANCE_LEVELS,
+  SPEECH_GATE,
   type Denoiser,
   type EnhanceLevel,
+  type GainVerdict,
+  type SpeechReport,
 } from '../src/lib/render/audio';
 import { slugify } from '../src/lib/ids';
 
@@ -154,6 +166,9 @@ interface Options {
   readonly hardware: boolean;
   readonly enhance: EnhanceLevel;
   readonly lufs: number;
+  readonly maxGain: number;
+  readonly layout: TileFit;
+  readonly speechGate: number;
   readonly rnnoiseModel: string | null;
   readonly sampleMs: number | null;
   readonly sampleAtMs: number | null;
@@ -183,6 +198,9 @@ function parseArgs(argv: readonly string[]): Options {
   let hardware = false;
   let enhance: EnhanceLevel = 'light';
   let lufs = DEFAULT_LOUDNESS.i;
+  let maxGain: number = SPEECH_GATE.maxGainDb;
+  let layout: TileFit = DEFAULT_TILE_FIT;
+  let speechGate: number = SPEECH_GATE.thresholdDb;
   let rnnoiseModel: string | null = null;
   let sampleMs: number | null = null;
   let sampleAtMs: number | null = null;
@@ -287,6 +305,33 @@ function parseArgs(argv: readonly string[]): Options {
       case '--labels':
         labels = true;
         break;
+      case '--layout': {
+        const value = next(index, arg);
+        if (value !== 'fill' && value !== 'fit') {
+          throw new Error(`--layout must be fill or fit, got "${value}"`);
+        }
+        layout = value;
+        index += 1;
+        break;
+      }
+      case '--max-gain': {
+        const value = Number(next(index, arg));
+        if (!Number.isFinite(value) || value < 0) {
+          throw new Error(`--max-gain wants a positive number of dB, got "${next(index, arg)}"`);
+        }
+        maxGain = value;
+        index += 1;
+        break;
+      }
+      case '--speech-gate': {
+        const value = Number(next(index, arg));
+        if (!Number.isFinite(value) || value >= 0) {
+          throw new Error(`--speech-gate wants a negative dBFS value, got "${next(index, arg)}"`);
+        }
+        speechGate = value;
+        index += 1;
+        break;
+      }
       case '--ffmpeg':
         ffmpegPath = next(index, arg);
         index += 1;
@@ -369,6 +414,9 @@ function parseArgs(argv: readonly string[]): Options {
     hardware,
     enhance,
     lufs,
+    maxGain,
+    layout,
+    speechGate,
     rnnoiseModel,
     sampleMs,
     sampleAtMs,
@@ -757,35 +805,139 @@ async function renderGrid(
  * reference, because noise reduction and compression are judgement calls and a
  * judgement call should never be the only copy.
  */
+/** What the enhancer did to one track, for the report. */
+export interface EnhanceResult {
+  readonly verdict: GainVerdict;
+  /** Loudness of the speech alone, or null if none was found. */
+  readonly speechLufs: number | null;
+  readonly gainDb: number;
+  readonly wantedDb: number;
+  readonly speech: SpeechReport;
+}
+
 async function enhanceTrack(
   rawWav: string,
   output: string,
   level: EnhanceLevel,
   denoiser: Denoiser,
   lufs: number,
+  durationSeconds: number,
+  maxGainDb: number,
+  gateThresholdDb: number,
   verbose: boolean,
-): Promise<{ measuredI: number | null; linear: boolean }> {
+): Promise<EnhanceResult> {
   const target = { ...DEFAULT_LOUDNESS, i: lufs };
 
-  const measureStages = enhanceStages({ level, denoiser, target, measuring: true });
+  // One measuring pass, gated to speech. silencedetect rides along in the
+  // same chain and logs what it skipped, so the speech duration comes back
+  // without a second trip through the audio.
+  const measureStages = enhanceStages({
+    level,
+    denoiser,
+    target,
+    measuring: true,
+    gateToSpeech: true,
+    gateThresholdDb,
+  });
   const stderr = await runFfmpegCapture(enhancePassArgs(rawWav, measureStages, null), {
     label: `measuring ${path.basename(rawWav)}`,
   });
-  const measured = parseLoudnormJson(stderr);
-  const usable = measured !== null && measurementIsUsable(measured);
+
+  const speech = speechReport(stderr, durationSeconds);
+  const decision = decideGain(target, parseLoudnormJson(stderr), maxGainDb);
 
   const applyStages = enhanceStages({
     level,
     denoiser,
     target,
-    measured: usable ? measured : null,
+    measured: decision.measured,
+    // Nothing to normalise towards. Clean the track up and leave its level
+    // exactly where it was recorded.
+    skipLoudness: decision.verdict === 'no-speech',
+    // Capped: lift by a known amount rather than towards the target, because
+    // loudnorm cannot be told to stop short of it.
+    fixedGainDb: decision.verdict === 'capped' ? decision.gainDb : undefined,
   });
   await runFfmpegCapture(enhancePassArgs(rawWav, applyStages, output), {
     label: `enhancing ${path.basename(rawWav)}`,
     verbose,
   });
 
-  return { measuredI: measured?.inputI ?? null, linear: usable };
+  return {
+    verdict: decision.verdict,
+    speechLufs: decision.speechLufs,
+    gainDb: decision.gainDb,
+    wantedDb: decision.wantedDb,
+    speech,
+  };
+}
+
+/** One line for the console, while the render runs. */
+function describeEnhancement(result: EnhanceResult): string {
+  const speech = `${result.speech.speechSeconds.toFixed(1)}s speech`;
+  switch (result.verdict) {
+    case 'no-speech':
+      return `no speech found, level left alone (${speech})`;
+    case 'capped':
+      return (
+        `speech at ${result.speechLufs?.toFixed(2)} LUFS, ` +
+        `gain CAPPED at +${result.gainDb.toFixed(1)} dB of +${result.wantedDb.toFixed(1)} ` +
+        `(${speech})`
+      );
+    default:
+      return (
+        `speech at ${result.speechLufs?.toFixed(2)} LUFS, ` +
+        `+${result.gainDb.toFixed(1)} dB (${speech})`
+      );
+  }
+}
+
+/**
+ * What the enhancer did, for the report.
+ *
+ * Both unusual outcomes get a *** marker, because both mean the track in
+ * final.mp4 is not where the loudness target says it should be, and finding
+ * that out by ear halfway through an edit is expensive.
+ */
+function enhancementLines(result: EnhanceResult): string[] {
+  const lines: string[] = [];
+  const share = (result.speech.fraction * 100).toFixed(1);
+  const speech = `${formatMs(result.speech.speechSeconds * 1000)} of speech (${share}% of the track)`;
+
+  switch (result.verdict) {
+    case 'no-speech':
+      lines.push(
+        `  *** NO SPEECH DETECTED above ${SPEECH_GATE.thresholdDb} dBFS. The track was cleaned ` +
+          'but NOT normalised: it stays at the level it was recorded.',
+        '      Normalising room noise to the speech target is how a silent participant ' +
+          'ends up louder than the people who spoke.',
+        `      If they did speak and were simply very quiet, re-run with ` +
+          `--speech-gate ${SPEECH_GATE.thresholdDb - 15}.`,
+      );
+      break;
+    case 'capped':
+      lines.push(
+        `  *** GAIN CAPPED: speech measured ${result.speechLufs?.toFixed(1)} LUFS and wanted ` +
+          `+${result.wantedDb.toFixed(1)} dB; applied +${result.gainDb.toFixed(1)} dB.`,
+        `      This track is about ${(result.wantedDb - result.gainDb).toFixed(1)} dB below ` +
+          'the others in the mix. Raise it by hand if the voice is clean enough to take it.',
+        `      ${speech}`,
+      );
+      break;
+    default:
+      lines.push(
+        `  speech at ${result.speechLufs?.toFixed(1)} LUFS, lifted +${result.gainDb.toFixed(1)} dB · ${speech}`,
+      );
+      break;
+  }
+
+  if (result.verdict !== 'no-speech' && result.speech.little) {
+    lines.push(
+      `  *** LITTLE SPEECH: only ${formatMs(result.speech.speechSeconds * 1000)} of this track ` +
+        'is above the gate, so its level was set from very little evidence.',
+    );
+  }
+  return lines;
 }
 
 function buildReport(
@@ -795,6 +947,7 @@ function buildReport(
   sizes: ReadonlyMap<string, number>,
   canvases: ReadonlyMap<string, { width: number; height: number }> = new Map(),
   sample: { readonly startMs: number; readonly sessionMs: number } | null = null,
+  enhancement: ReadonlyMap<string, EnhanceResult> = new Map(),
 ): string {
   const lines: string[] = [];
   lines.push(`Session ${plan.sessionId}`);
@@ -828,6 +981,8 @@ function buildReport(
     } else {
       lines.push(`  microphone peaked at ${participant.micPeakDb.toFixed(1)} dBFS`);
     }
+    const enhanced = enhancement.get(participant.slug);
+    if (enhanced) lines.push(...enhancementLines(enhanced));
     lines.push(
       `  clock uncertainty +/-${participant.uncertaintyMs}ms` +
         (participant.nudgeMs !== 0
@@ -1145,6 +1300,7 @@ async function main(): Promise<void> {
 
   // Enhanced audio, written beside the raw wavs and never over them.
   const enhancedWavs: string[] = [];
+  const enhancement = new Map<string, EnhanceResult>();
   if (options.enhance !== 'off') {
     for (const participant of renderable) {
       const raw = path.join(options.outDir, 'tracks', `${participant.slug}.wav`);
@@ -1156,14 +1312,15 @@ async function main(): Promise<void> {
         options.enhance,
         denoiser,
         options.lufs,
+        plan.durationMs / 1000,
+        options.maxGain,
+        options.speechGate,
         options.verbose,
       );
       enhancedWavs.push(enhanced);
       written.push(enhanced);
-      console.log(
-        `${DIM}  ${participant.slug}: measured ${result.measuredI ?? 'nothing usable'} LUFS, ` +
-          `${result.linear ? 'normalised linearly' : 'normalised dynamically'}${RESET}`,
-      );
+      enhancement.set(participant.slug, result);
+      console.log(`${DIM}  ${participant.slug}: ${describeEnhancement(result)}${RESET}`);
     }
   }
 
@@ -1172,7 +1329,7 @@ async function main(): Promise<void> {
 
     // Background and rounded corners, when asked for.
     let style: FrameStyle | undefined;
-    let maskPath: string | undefined;
+    let maskPaths: string[] | undefined;
     if (options.background !== null) {
       if (!isHexColour(options.background)) {
         try {
@@ -1188,14 +1345,26 @@ async function main(): Promise<void> {
         cellPadding: Math.round(options.cellPadding),
         cornerRadius: Math.round(options.cornerRadius),
       };
-      // One mask for every tile: they are all the same size.
-      const box = cellBoxes(rendered.length, geometry, style.cellPadding)[0];
-      if (!box) throw new Error('Could not work out the tile size for the background');
-      maskPath = path.join(options.outDir, 'cell-mask.png');
-      await runFfmpeg(roundedMaskArgs(box.width, box.height, style.cornerRadius, maskPath), {
-        label: 'drawing the rounded-corner mask',
-        verbose: options.verbose,
-      });
+      // A mask per tile, drawn once per distinct size. Under `fill` every
+      // tile is its cell and there is only ever one; under `fit` a tile is
+      // only as big as its own picture, so two people recording at different
+      // resolutions need different masks.
+      const rects = tileRects(rendered, geometry, style.cellPadding, options.layout);
+      const drawn = new Map<string, string>();
+      maskPaths = [];
+      for (const rect of rects) {
+        const key = `${rect.width}x${rect.height}`;
+        let file = drawn.get(key);
+        if (!file) {
+          file = path.join(options.outDir, `cell-mask-${key}.png`);
+          await runFfmpeg(roundedMaskArgs(rect.width, rect.height, style.cornerRadius, file), {
+            label: `drawing the ${key} rounded-corner mask`,
+            verbose: options.verbose,
+          });
+          drawn.set(key, file);
+        }
+        maskPaths.push(file);
+      }
     }
 
     // The mix is normalised as its own programme. Each track was taken to the
@@ -1224,8 +1393,9 @@ async function main(): Promise<void> {
     written.push(
       await renderGrid(rendered, options.outDir, geometry, plan.durationMs, options.verbose, {
         style,
-        maskPath,
+        maskPaths,
         labels,
+        fit: options.layout,
         audioFiles: enhancedWavs.length > 0 ? enhancedWavs : undefined,
         mixStages,
       }),
@@ -1233,7 +1403,8 @@ async function main(): Promise<void> {
   }
 
   const reportPath = path.join(options.outDir, 'report.txt');
-  const report = buildReport(plan, timeline.originServer, written, sizes, canvases, sample);
+  const report = buildReport(
+    plan, timeline.originServer, written, sizes, canvases, sample, enhancement);
   await writeFile(reportPath, `${report}\n`, 'utf8');
   console.log(`\n${report}`);
   console.log(`\n${GREEN}Done.${RESET} Report written to ${reportPath}`);

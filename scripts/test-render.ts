@@ -17,6 +17,8 @@ import {
   gridArgs,
   hardwareQuality,
   hexToFfmpegColour,
+  tileRects,
+  DEFAULT_FRAME_COLOUR,
   isHexColour,
   nativeCanvas,
   roundedMaskArgs,
@@ -34,6 +36,14 @@ import {
   DEFAULT_LOUDNESS,
 } from '../src/lib/render/audio';
 import { parseDuration } from './lib/duration';
+import {
+  decideGain,
+  parseSilenceSeconds,
+  speechGateStages,
+  speechReport,
+  SPEECH_GATE,
+  type LoudnormMeasurement,
+} from '../src/lib/render/audio';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -774,12 +784,13 @@ async function main(): Promise<void> {
 
     const styled = gridArgs(tiles, 10_000, 'out.mp4', geometry, {
       style: { background: '#101014', cellPadding: 24, cornerRadius: 24 },
-      maskPath: 'mask.png',
+      maskPaths: ['mask.png', 'mask.png'],
     }).join(' ');
     check('grid: a background switches to overlay compositing',
       styled.includes('overlay=') && !styled.includes('xstack'), '');
     check('grid: tiles get rounded corners', styled.includes('alphamerge'));
-    check('grid: the mask is split once per tile', styled.includes('split=2'));
+    check('grid: every tile gets its own mask input',
+      (styled.match(/-i mask\.png/g) ?? []).length === 2);
     check('grid: the background colour is passed to ffmpeg', styled.includes('0x101014'));
     check('grid: output is brought back to yuv420p for H.264', styled.includes('format=yuv420p'));
 
@@ -788,7 +799,7 @@ async function main(): Promise<void> {
       () => gridArgs(tiles, 10_000, 'out.mp4', geometry, {
         style: { background: '#101014', cellPadding: 24, cornerRadius: 24 },
       }),
-      /needs a rounded-corner mask/,
+      /needs rounded-corner masks/,
     );
     throws(
       'grid: mismatched audio files are refused',
@@ -803,6 +814,69 @@ async function main(): Promise<void> {
       labelled.includes("text='Alex'") && labelled.includes("text='Sam'"));
     check('grid: labels are drawn after compositing, never onto a tile',
       labelled.indexOf('xstack') < labelled.indexOf('drawtext'));
+
+    // ── fill and fit ──────────────────────────────────────────────────────
+    //
+    // Two 16:9 tracks cannot tile a 16:9 frame: side by side each cell is
+    // 960x1080, taller than it is wide. Something has to give.
+    const sized = [
+      { slug: 'alex', mp4: 'a.mp4', displayName: 'Alex', width: 1280, height: 720 },
+      { slug: 'sam', mp4: 's.mp4', displayName: 'Sam', width: 1280, height: 720 },
+    ];
+
+    const filled = gridArgs(sized, 10_000, 'out.mp4', geometry, { fit: 'fill' }).join(' ');
+    check('fit: fill scales up and crops, so no bars appear',
+      filled.includes('force_original_aspect_ratio=increase') && filled.includes('crop=960:1080'));
+    check('fit: fill never pads', !filled.includes('pad=960:1080'));
+
+    const fitted = gridArgs(sized, 10_000, 'out.mp4', geometry, { fit: 'fit' }).join(' ');
+    check('fit: fit scales down and pads, keeping the whole shot',
+      fitted.includes('force_original_aspect_ratio=decrease') && fitted.includes('pad=960:1080'));
+    check('fit: the bars are the frame colour, not black',
+      fitted.includes(`color=${hexToFfmpegColour(DEFAULT_FRAME_COLOUR)}`) &&
+        !fitted.includes('pad=960:1080:(ow-iw)/2:(oh-ih)/2,'),
+      DEFAULT_FRAME_COLOUR);
+    check('fit: fill is the default',
+      gridArgs(sized, 10_000, 'out.mp4', geometry).join(' ') === filled);
+
+    // With a background, a letterboxed tile must occupy only its own picture
+    // so the backdrop shows around it -- padding would hide the backdrop
+    // behind a rectangle of flat colour.
+    const rects = tileRects(sized, geometry, 24, 'fit');
+    const first = rects[0];
+    check('fit: the tile rect keeps the track\'s own shape',
+      first !== undefined &&
+        Math.abs(first.width / first.height - 1280 / 720) < 0.01,
+      first ? `${first.width}x${first.height}` : 'none');
+    check('fit: and is centred in its cell',
+      first !== undefined && first.y > 24, first ? `y=${first.y}` : 'none');
+    check('fit: with fill the tile rect is the whole cell',
+      JSON.stringify(tileRects(sized, geometry, 24, 'fill')) ===
+        JSON.stringify(cellBoxes(2, geometry, 24)));
+    check('fit: a track of unknown size falls back to its cell',
+      JSON.stringify(tileRects(tiles, geometry, 24, 'fit')) ===
+        JSON.stringify(cellBoxes(2, geometry, 24)));
+    check('fit: every rect is even, so chroma lands on whole samples',
+      rects.every((r) => r.x % 2 === 0 && r.y % 2 === 0 && r.width % 2 === 0 && r.height % 2 === 0));
+
+    const framedFit = gridArgs(sized, 10_000, 'out.mp4', geometry, {
+      fit: 'fit',
+      style: { background: 'bg.jpg', cellPadding: 24, cornerRadius: 24 },
+      maskPaths: ['m1.png', 'm2.png'],
+    }).join(' ');
+    check('fit: with a background the tile is overlaid at its own size',
+      first !== undefined && framedFit.includes(`overlay=${first.x}:${first.y}`));
+    check('fit: so the mask matches the picture, not the cell',
+      framedFit.includes('-i m1.png') && framedFit.includes('-i m2.png'));
+
+    throws(
+      'fit: a mask per tile is required',
+      () => gridArgs(sized, 10_000, 'out.mp4', geometry, {
+        style: { background: 'bg.jpg', cellPadding: 24, cornerRadius: 24 },
+        maskPaths: ['only-one.png'],
+      }),
+      /they must match/,
+    );
 
     // The default engine: PNGs drawn here and composited with overlay, so a
     // build without freetype renders the same video.
@@ -877,6 +951,109 @@ async function main(): Promise<void> {
     check('ffmpeg: falls back to Homebrew or PATH',
       fallback.reason === 'homebrew' ? fallback.ffmpeg === HOMEBREW_FFMPEG : fallback.ffmpeg === 'ffmpeg',
       `${fallback.ffmpeg} (${fallback.reason})`);
+  }
+
+  // ── Speech gating and the gain cap ──────────────────────────────────────
+  //
+  // loudnorm will lift anything to the target, including a track of nothing
+  // but room noise. At -60 LUFS that is about +45 dB, and the participant who
+  // said least arrives in the mix as a wall of hiss.
+  {
+    const target = DEFAULT_LOUDNESS;
+    const measurement = (inputI: number): LoudnormMeasurement => ({
+      inputI,
+      inputTp: inputI + 12,
+      inputLra: 7,
+      inputThresh: inputI - 10,
+      targetOffset: 0.3,
+    });
+
+    const gate = speechGateStages().join(',');
+    check('gate: silence is detected and removed',
+      gate.includes('silencedetect') && gate.includes('silenceremove'));
+    check('gate: detection only logs, so the cut is a separate decision',
+      gate.indexOf('silencedetect') < gate.indexOf('silenceremove'));
+    check('gate: the threshold is the one in SPEECH_GATE',
+      gate.includes(`${SPEECH_GATE.thresholdDb}dB`));
+    check('gate: all silence is removed, not just the ends',
+      gate.includes('stop_periods=-1'));
+
+    check('gate: silence durations are summed',
+      Math.abs(parseSilenceSeconds(
+        'silence_duration: 7.000312\nsilence_duration: 7.5\n') - 14.500312) < 1e-6);
+    check('gate: no silence reported means none', parseSilenceSeconds('nothing here') === 0);
+
+    const spoke = speechReport('silence_duration: 14\n', 20);
+    check('speech: duration is the track minus the silence', Math.abs(spoke.speechSeconds - 6) < 1e-9);
+    check('speech: and the fraction follows', Math.abs(spoke.fraction - 0.3) < 1e-9);
+    const silent = speechReport('silence_duration: 20\n', 20);
+    check('speech: an all-silent track has none', silent.speechSeconds === 0 && silent.little);
+    // ffmpeg's own numbers can sum a hair over the duration.
+    check('speech: rounding never produces a negative time',
+      speechReport('silence_duration: 20.004\n', 20).speechSeconds === 0);
+    check('speech: plenty of speech is not flagged',
+      !speechReport('silence_duration: 100\n', 600).little);
+    check('speech: a few seconds in a long session is flagged',
+      speechReport('silence_duration: 597\n', 600).little);
+
+    // The ordinary case: a normal voice, lifted a normal amount.
+    const normal = decideGain(target, measurement(-24));
+    check('gain: a normal track is normalised to the target',
+      normal.verdict === 'normal' && Math.abs(normal.gainDb - 8) < 1e-9);
+    check('gain: and its real measurement is handed on unchanged',
+      normal.measured?.inputI === -24 && normal.measured.targetOffset === 0.3);
+
+    // The case this exists for.
+    const noisy = decideGain(target, measurement(-62));
+    check('gain: a track needing +46 dB is capped',
+      noisy.verdict === 'capped' && noisy.gainDb === SPEECH_GATE.maxGainDb, String(noisy.gainDb));
+    check('gain: the report can say what it wanted', Math.abs(noisy.wantedDb - 46) < 1e-9);
+    // The cap deliberately does NOT go through loudnorm: told a measurement
+    // that disagrees with what it hears, loudnorm falls back to dynamic
+    // normalisation and takes the track to the target anyway.
+    check('gain: a capped track is not handed to loudnorm at all',
+      noisy.measured === null);
+
+    const capStages = enhanceStages({
+      level: 'light', denoiser: { kind: 'none' }, fixedGainDb: noisy.gainDb,
+    }).join(',');
+    check('cap: it is lifted by an explicit gain instead',
+      capStages.includes(`volume=${SPEECH_GATE.maxGainDb.toFixed(2)}dB`), capStages);
+    check('cap: with no loudnorm anywhere in the chain', !capStages.includes('loudnorm'));
+    check('cap: and a limiter behind it, since +20 dB is where clipping lives',
+      capStages.includes('alimiter'));
+    check('cap: the limiter must not auto-level, or it undoes the cap',
+      capStages.includes('level=false'), capStages);
+
+    check('gain: exactly at the cap is not capped',
+      decideGain(target, measurement(target.i - SPEECH_GATE.maxGainDb)).verdict === 'normal');
+    check('gain: a loud track is turned DOWN without a floor',
+      decideGain(target, measurement(-8)).gainDb === -8);
+    check('gain: a custom cap is honoured',
+      decideGain(target, measurement(-62), 6).gainDb === 6);
+
+    // Nothing survived the gate.
+    const none = decideGain(target, null);
+    check('gain: no speech means no normalisation at all',
+      none.verdict === 'no-speech' && none.gainDb === 0 && none.measured === null);
+    check('gain: digital silence is treated as no speech, not as -70 LUFS',
+      decideGain(target, measurement(-91)).verdict === 'no-speech');
+
+    // The chain the measuring pass actually runs.
+    const measuring = enhanceStages({
+      level: 'light', denoiser: { kind: 'afftdn' }, measuring: true, gateToSpeech: true,
+    }).join(',');
+    check('chain: the gate sits after the compressor, judging what loudnorm will see',
+      measuring.indexOf('acompressor') < measuring.indexOf('silenceremove') &&
+        measuring.indexOf('silenceremove') < measuring.indexOf('loudnorm'));
+    const writing = enhanceStages({ level: 'light', denoiser: { kind: 'afftdn' } }).join(',');
+    check('chain: the track that gets WRITTEN keeps every sample',
+      !writing.includes('silenceremove'), writing);
+    const unnormalised = enhanceStages({
+      level: 'light', denoiser: { kind: 'afftdn' }, skipLoudness: true,
+    }).join(',');
+    check('chain: a no-speech track is cleaned but not normalised',
+      !unnormalised.includes('loudnorm') && unnormalised.includes('highpass'));
   }
 
   // ── Labels ──────────────────────────────────────────────────────────────

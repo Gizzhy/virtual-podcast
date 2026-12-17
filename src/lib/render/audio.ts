@@ -160,6 +160,30 @@ export interface EnhanceOptions {
   readonly measuring?: boolean;
   /** High-pass corner. Rumble, desk bumps and handling noise live below it. */
   readonly highPassHz?: number;
+  /**
+   * Strip everything but speech before measuring.
+   *
+   * Only meaningful on a measuring pass: it changes what loudnorm is shown,
+   * not what gets written. See SPEECH_GATE.
+   */
+  readonly gateToSpeech?: boolean;
+  /** Gate threshold, when gating. Defaults to SPEECH_GATE.thresholdDb. */
+  readonly gateThresholdDb?: number;
+  /**
+   * Lift by exactly this much instead of normalising to the target.
+   *
+   * Used when the gain was capped: loudnorm cannot be made to apply a gain
+   * other than the one it works out for itself. See decideGain.
+   */
+  readonly fixedGainDb?: number;
+  /**
+   * Clean the track up but leave its level alone.
+   *
+   * Used when no speech was found: there is nothing to normalise towards, and
+   * lifting room noise to a speech target is the exact failure this is here to
+   * prevent.
+   */
+  readonly skipLoudness?: boolean;
 }
 
 /**
@@ -185,6 +209,24 @@ export function enhanceStages(options: EnhanceOptions): string[] {
     `acompressor=threshold=${settings.thresholdLinear}:ratio=${settings.ratio}:` +
       `attack=20:release=250:makeup=${settings.makeup}`,
   );
+
+  // The gate goes after the compressor so it judges the signal loudnorm is
+  // about to see, not the one that arrived.
+  if (options.gateToSpeech) {
+    stages.push(...speechGateStages(options.gateThresholdDb));
+  }
+
+  if (options.skipLoudness) {
+    stages.push(`aresample=${sampleRate}`);
+    return stages;
+  }
+
+  if (options.fixedGainDb !== undefined) {
+    stages.push(
+      ...fixedGainStages(options.fixedGainDb, options.target ?? DEFAULT_LOUDNESS, sampleRate),
+    );
+    return stages;
+  }
 
   stages.push(
     ...loudnormStage(
@@ -287,4 +329,174 @@ export function measurementIsUsable(measured: LoudnormMeasurement): boolean {
     Number.isFinite(measured.inputTp) &&
     measured.inputTp > -99
   );
+}
+
+/**
+ * Gating speech out of room noise, and the ceiling on how far a track may be
+ * lifted.
+ *
+ * loudnorm on its own will happily raise anything to the target. A track of
+ * nothing but room noise measures around -60 LUFS, so normalising it to -16
+ * applies about +45 dB -- and a participant who barely spoke arrives in the
+ * mix as a wall of amplified hiss, their microphone effectively turned into a
+ * room mic for everybody else's audio.
+ *
+ * Two independent defences, because each covers a case the other does not:
+ *
+ *  - Measure on SPEECH ONLY. The gate strips everything below the threshold
+ *    first, so the gain is set by how loud the person actually talks rather
+ *    than by the average of their voice and the forty minutes of silence
+ *    around it.
+ *  - Cap the gain regardless. If the gate is fooled -- a noisy room, a fan, a
+ *    television -- the cap still stands between that and the mix.
+ */
+export const SPEECH_GATE = {
+  /** Below this, it is not speech. Standard noise-gate territory. */
+  thresholdDb: -40,
+  /**
+   * How long it must stay quiet before the gate closes.
+   *
+   * Short enough to drop the gaps between sentences, long enough not to chop
+   * the quiet tail off a word.
+   */
+  holdSeconds: 0.2,
+  /** The most the enhancer may lift a track, however quiet it measures. */
+  maxGainDb: 20,
+  /** Below this much detected speech, say so in the report. */
+  minSpeechSeconds: 10,
+  /** Or below this share of their time on the call. */
+  minSpeechFraction: 0.02,
+} as const;
+
+/**
+ * Stages that measure how much speech there is, and keep only that.
+ *
+ * `silencedetect` changes nothing: it passes the audio through and logs what
+ * it found, which is how the speech duration comes back. `silenceremove` then
+ * does the actual cutting, so whatever follows sees speech alone.
+ *
+ * Only ever used in a measuring pass. The track that gets written keeps every
+ * sample, including the silence -- these are editing masters, and a gate that
+ * guessed wrong would have thrown away the evidence.
+ */
+export function speechGateStages(
+  thresholdDb: number = SPEECH_GATE.thresholdDb,
+  holdSeconds: number = SPEECH_GATE.holdSeconds,
+): string[] {
+  return [
+    `silencedetect=n=${thresholdDb}dB:d=${holdSeconds}`,
+    `silenceremove=start_periods=1:start_duration=0:start_threshold=${thresholdDb}dB:` +
+      `stop_periods=-1:stop_duration=${holdSeconds}:stop_threshold=${thresholdDb}dB`,
+  ];
+}
+
+/** Total silence ffmpeg reported, in seconds. */
+export function parseSilenceSeconds(stderr: string): number {
+  let total = 0;
+  for (const match of stderr.matchAll(/silence_duration:\s*([0-9]+(?:\.[0-9]+)?)/g)) {
+    const value = Number(match[1]);
+    if (Number.isFinite(value)) total += value;
+  }
+  return total;
+}
+
+export interface SpeechReport {
+  readonly speechSeconds: number;
+  readonly totalSeconds: number;
+  /** Share of the track that was speech, 0..1. */
+  readonly fraction: number;
+  /** Worth mentioning in the report. */
+  readonly little: boolean;
+}
+
+export function speechReport(stderr: string, totalSeconds: number): SpeechReport {
+  const silence = parseSilenceSeconds(stderr);
+  // Clamped: rounding in ffmpeg's own numbers can put the sum a hair over the
+  // duration, and a negative speech time would read as nonsense.
+  const speechSeconds = Math.max(0, Math.min(totalSeconds, totalSeconds - silence));
+  const fraction = totalSeconds > 0 ? speechSeconds / totalSeconds : 0;
+  return {
+    speechSeconds,
+    totalSeconds,
+    fraction,
+    little:
+      speechSeconds < SPEECH_GATE.minSpeechSeconds ||
+      fraction < SPEECH_GATE.minSpeechFraction,
+  };
+}
+
+export type GainVerdict = 'normal' | 'capped' | 'no-speech';
+
+export interface GainDecision {
+  readonly verdict: GainVerdict;
+  /** What loudnorm will actually apply, in dB. */
+  readonly gainDb: number;
+  /** What it would have applied, uncapped. */
+  readonly wantedDb: number;
+  /**
+   * The measurement to hand the second pass, already adjusted for the cap.
+   * Null means: do not normalise this track at all.
+   */
+  readonly measured: LoudnormMeasurement | null;
+  /** Loudness of the speech alone, or null if none was found. */
+  readonly speechLufs: number | null;
+}
+
+/**
+ * Decide how far to lift a track, from a measurement of its speech alone.
+ *
+ * The cap cannot be applied through loudnorm. The obvious trick -- hand it a
+ * measured_I of (target - cap) so its linear gain comes out as the cap -- does
+ * not work: loudnorm analyses the audio itself, notices the declared
+ * measurement does not match what it is hearing, and quietly falls back to
+ * dynamic normalisation, which takes the track to the target anyway. Measured
+ * on a -58 LUFS tone that is supposed to be capped at +20 dB, it arrived at
+ * -16.05. So a capped track is lifted by an explicit `volume` instead, with a
+ * limiter behind it, and loudnorm is left out of that path entirely.
+ */
+export function decideGain(
+  target: LoudnessTarget,
+  speech: LoudnormMeasurement | null,
+  maxGainDb: number = SPEECH_GATE.maxGainDb,
+): GainDecision {
+  // No speech survived the gate: this is a track of room noise. Leaving it
+  // where it was recorded is the only safe answer -- normalising it is how a
+  // silent participant ends up louder than the people who spoke.
+  if (!speech || !measurementIsUsable(speech)) {
+    return { verdict: 'no-speech', gainDb: 0, wantedDb: 0, measured: null, speechLufs: null };
+  }
+
+  const wantedDb = target.i - speech.inputI;
+  if (wantedDb <= maxGainDb) {
+    return { verdict: 'normal', gainDb: wantedDb, wantedDb, measured: speech, speechLufs: speech.inputI };
+  }
+
+  // measured stays null: the caller applies gainDb directly rather than
+  // handing this to loudnorm, for the reason above.
+  return {
+    verdict: 'capped',
+    gainDb: maxGainDb,
+    wantedDb,
+    measured: null,
+    speechLufs: speech.inputI,
+  };
+}
+
+/**
+ * Lift a track by a known amount, with a limiter instead of loudnorm.
+ *
+ * Used for a capped track. `level=false` matters more than it looks: alimiter
+ * auto-levels by default, which would quietly make up the gain the cap just
+ * took away and leave the whole thing pointless.
+ */
+export function fixedGainStages(
+  gainDb: number,
+  target: LoudnessTarget = DEFAULT_LOUDNESS,
+  sampleRate = 48_000,
+): string[] {
+  return [
+    `volume=${gainDb.toFixed(2)}dB`,
+    `alimiter=limit=${dbToLinear(target.tp).toFixed(6)}:level=false`,
+    `aresample=${sampleRate}`,
+  ];
 }

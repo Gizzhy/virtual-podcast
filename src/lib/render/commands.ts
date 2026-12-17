@@ -271,14 +271,105 @@ export interface GridTile {
   readonly mp4: string;
   /** Shown by --labels. Falls back to the slug. */
   readonly displayName?: string;
+  /** The rendered track's own size, so `fit` knows what shape it is. */
+  readonly width?: number;
+  readonly height?: number;
+}
+
+/**
+ * What to do when a person's picture is not the shape of their cell.
+ *
+ * Two 16:9 tracks cannot tile a 16:9 frame: side by side, each cell is 8:9,
+ * which is taller than it is wide. Something has to give.
+ *
+ * `fill` crops to the cell, centred, so the frame is full of picture and the
+ * sides of each shot are lost. `fit` keeps the whole shot and lets the
+ * backdrop show above and below it.
+ */
+export type TileFit = 'fill' | 'fit';
+
+export const DEFAULT_TILE_FIT: TileFit = 'fill';
+
+/**
+ * The colour behind a letterboxed tile when there is no --background.
+ *
+ * Not black: black reads as a broken video rather than a deliberate frame,
+ * and against a dark grey the picture still has an edge.
+ */
+export const DEFAULT_FRAME_COLOUR = '#101014';
+
+/**
+ * The rectangle each tile actually occupies.
+ *
+ * With `fill` that is the whole cell. With `fit` it is the largest rectangle
+ * of the track's own shape that fits inside the cell, centred -- which is what
+ * lets a background show around it instead of a black bar.
+ *
+ * A track whose size is unknown gets the whole cell and is letterboxed inside
+ * it by ffmpeg instead; the result looks the same against a flat colour and
+ * only differs against a background image.
+ */
+export function tileRects(
+  tiles: readonly GridTile[],
+  geometry: { readonly width: number; readonly height: number },
+  padding: number,
+  fit: TileFit,
+): CellBox[] {
+  const boxes = cellBoxes(tiles.length, geometry, padding);
+  if (fit === 'fill') return boxes;
+
+  return boxes.map((box, index) => {
+    const tile = tiles[index];
+    if (!tile?.width || !tile.height) return box;
+    const scale = Math.min(box.width / tile.width, box.height / tile.height);
+    const width = even(tile.width * scale);
+    const height = even(tile.height * scale);
+    return {
+      // Even offsets as well as even sizes: an overlay on an odd coordinate
+      // lands on half a chroma sample and softens the whole tile.
+      x: box.x + even((box.width - width) / 2),
+      y: box.y + even((box.height - height) / 2),
+      width,
+      height,
+    };
+  });
+}
+
+/** Scale a source into a box, either cropping to fill it or padding to fit. */
+export function tileScaleFilter(
+  width: number,
+  height: number,
+  fit: TileFit,
+  padColour: string,
+): string {
+  if (fit === 'fill') {
+    return (
+      `scale=${width}:${height}:force_original_aspect_ratio=increase,` +
+      `crop=${width}:${height}`
+    );
+  }
+  return (
+    `scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
+    `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=${hexToFfmpegColour(padColour)}`
+  );
 }
 
 /** Stack the finished per-person tracks into one grid. */
 export interface GridOptions {
   /** Background image or colour, with tile padding and rounded corners. */
   readonly style?: FrameStyle;
-  /** Path to the rounded-corner mask, required when style is set. */
-  readonly maskPath?: string;
+  /**
+   * Rounded-corner masks, one per tile in tile order. Required when style is
+   * set. They are per tile rather than one shared mask because a letterboxed
+   * tile occupies a smaller rectangle than its cell, and the mask has to match
+   * the picture, not the cell -- otherwise the rounded corners would be cut
+   * around the black bars instead of around the shot.
+   */
+  readonly maskPaths?: readonly string[];
+  /** How a tile that is not its cell's shape is handled. */
+  readonly fit?: TileFit;
+  /** Shows behind a letterboxed tile when there is no background image. */
+  readonly frameColour?: string;
   /** Draw each person's name on their tile. */
   readonly labels?: LabelStyle;
   /**
@@ -309,8 +400,16 @@ export function gridArgs(
   options: GridOptions = {},
 ): string[] {
   if (tiles.length === 0) throw new Error('The grid needs at least one track');
-  if (options.style && !options.maskPath) {
-    throw new Error('A background needs a rounded-corner mask; build one with roundedMaskArgs');
+  const fit = options.fit ?? DEFAULT_TILE_FIT;
+  const frameColour = options.frameColour ?? DEFAULT_FRAME_COLOUR;
+  if (options.style && !options.maskPaths) {
+    throw new Error('A background needs rounded-corner masks; build them with roundedMaskArgs');
+  }
+  if (options.style && options.maskPaths && options.maskPaths.length !== tiles.length) {
+    throw new Error(
+      `Got ${options.maskPaths.length} mask(s) for ${tiles.length} tile(s); ` +
+        'they must match, in tile order',
+    );
   }
   if (options.audioFiles && options.audioFiles.length !== tiles.length) {
     throw new Error(
@@ -358,7 +457,7 @@ export function gridArgs(
 
   if (options.style) {
     const { style } = options;
-    const boxes = cellBoxes(tiles.length, geometry, style.cellPadding);
+    const boxes = tileRects(tiles, geometry, style.cellPadding, fit);
 
     // Background: an image is scaled to cover and cropped, so it fills the
     // frame without distortion whatever shape it arrived in.
@@ -381,20 +480,22 @@ export function gridArgs(
     }
     input += 1;
 
-    // One mask, split so each cell can have its own copy: a filter output can
-    // only be consumed once.
-    args.push('-loop', '1', '-framerate', String(fps), '-t', duration, '-i', options.maskPath!);
-    const maskInput = input;
-    input += 1;
-    filters.push(
-      `[${maskInput}:v]format=gray,split=${tiles.length}` +
-        boxes.map((_box, index) => `[m${index}]`).join(''),
-    );
+    // One mask input per tile. They may well be the same file, but each
+    // filter output can only be consumed once, so they are read separately
+    // rather than split -- and when the tiles are different shapes under
+    // `fit`, the masks genuinely differ.
+    const maskInputs = (options.maskPaths ?? []).map((maskPath) => {
+      args.push('-loop', '1', '-framerate', String(fps), '-t', duration, '-i', maskPath);
+      const index = input;
+      input += 1;
+      return index;
+    });
 
     boxes.forEach((box, index) => {
+      filters.push(`[${maskInputs[index]}:v]format=gray[m${index}]`);
       filters.push(
-        `[${tileInputs[index]}:v]scale=${box.width}:${box.height}:force_original_aspect_ratio=decrease,` +
-          `pad=${box.width}:${box.height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgba[t${index}]`,
+        `[${tileInputs[index]}:v]${tileScaleFilter(box.width, box.height, fit, frameColour)},` +
+          `setsar=1,format=rgba[t${index}]`,
       );
       filters.push(`[t${index}][m${index}]alphamerge[r${index}]`);
       filters.push(`[bg${index}][r${index}]overlay=${box.x}:${box.y}[bg${index + 1}]`);
@@ -409,8 +510,8 @@ export function gridArgs(
 
     tiles.forEach((_tile, index) => {
       filters.push(
-        `[${tileInputs[index]}:v]scale=${cellWidth}:${cellHeight}:force_original_aspect_ratio=decrease,` +
-          `pad=${cellWidth}:${cellHeight}:(ow-iw)/2:(oh-ih)/2,setsar=1[c${index}]`,
+        `[${tileInputs[index]}:v]${tileScaleFilter(cellWidth, cellHeight, fit, frameColour)},` +
+          `setsar=1[c${index}]`,
       );
       cells.push(`[c${index}]`);
     });
@@ -423,7 +524,7 @@ export function gridArgs(
         '-t',
         duration,
         '-i',
-        `color=c=black:s=${cellWidth}x${cellHeight}:r=${fps}`,
+        `color=c=${hexToFfmpegColour(frameColour)}:s=${cellWidth}x${cellHeight}:r=${fps}`,
       );
       filters.push(`[${input}:v]setsar=1[c${tiles.length + blank}]`);
       cells.push(`[c${tiles.length + blank}]`);
@@ -445,7 +546,10 @@ export function gridArgs(
     const stackedWidth = layout.cols * cellWidth;
     const stackedHeight = layout.rows * cellHeight;
     if (stackedWidth !== width || stackedHeight !== height) {
-      filters.push(`[grid]pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2[composited]`);
+      filters.push(
+        `[grid]pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:` +
+          `color=${hexToFfmpegColour(frameColour)}[composited]`,
+      );
     } else {
       filters.push('[grid]null[composited]');
     }
@@ -455,7 +559,7 @@ export function gridArgs(
   // so a rounded corner can never clip the text.
   if (options.labels?.engine === 'image') {
     const { images, inset } = options.labels;
-    const boxes = cellBoxes(tiles.length, geometry, options.style?.cellPadding ?? 0);
+    const boxes = tileRects(tiles, geometry, options.style?.cellPadding ?? 0, fit);
 
     // Each label is its own small input and its own overlay. One full-frame
     // overlay would be tidier to write and much more expensive to run:
@@ -476,7 +580,7 @@ export function gridArgs(
   } else if (options.labels?.engine === 'drawtext') {
     const { labels } = options;
     const padding = options.style?.cellPadding ?? 0;
-    const boxes = cellBoxes(tiles.length, geometry, padding);
+    const boxes = tileRects(tiles, geometry, padding, fit);
     const inset = Math.round(labels.fontSize * 0.6);
     const drawn = boxes.map((box, index) => {
       const tile = tiles[index];

@@ -536,6 +536,65 @@ That is a 32–37 dB lift, which is a lot of gain to put on anything. At that
 level the noise reduction is doing real work and you should listen to a sample
 before trusting an hour of it.
 
+### Speech gating, and a ceiling on the gain
+
+`loudnorm` will lift anything to the target, including a track with no speech
+in it. A track of nothing but room noise measures around **−60 LUFS**, so
+normalising it to −16 applies about **+45 dB** — and the participant who said
+least arrives in the mix as a wall of amplified hiss, louder than the people
+who actually spoke. Their microphone has effectively become a second room mic
+for everybody else's audio.
+
+Two independent defences, because each covers a case the other does not.
+
+**Measure on speech only.** The measuring pass runs `silenceremove` before
+`loudnorm`, so the gain is set by how loud the person actually talks rather
+than by the average of their voice and the forty minutes of silence around it.
+`silencedetect` rides along in the same chain — it changes nothing and only
+logs — so the speech duration comes back without a second trip through the
+audio. The gate is only ever in the *measuring* pass: the track that gets
+written keeps every sample, because these are editing masters and a gate that
+guessed wrong would have thrown the evidence away.
+
+**Cap the gain anyway**, at `--max-gain` (default 20 dB). If the gate is fooled
+— a noisy room, a fan, a television — the cap still stands between that and the
+mix.
+
+If no speech is found at all, the track is cleaned but **not normalised**: it
+stays at the level it was recorded. There is nothing to normalise towards, and
+lifting room noise to a speech target is the exact failure this is here to
+prevent. `--speech-gate` moves the threshold (default −40 dBFS) if somebody
+genuinely spoke that quietly.
+
+#### The cap cannot go through loudnorm
+
+The obvious implementation is to hand `loudnorm` a `measured_I` of
+(target − cap), since its linear gain is (target − measured_I). **That does not
+work.** loudnorm analyses the audio itself, notices the declared measurement
+disagrees with what it is hearing, and quietly falls back to dynamic
+normalisation — which takes the track to the target anyway. Measured on a
+−58 LUFS tone that was supposed to be capped at +20 dB, it arrived at
+**−16.05**: the cap had done nothing at all.
+
+So a capped track is lifted by an explicit `volume` with an `alimiter` behind
+it, and loudnorm is left out of that path. `level=false` on the limiter matters
+more than it looks: it auto-levels by default, which would quietly make up the
+gain the cap had just taken away.
+
+#### In the report
+
+```
+*** NO SPEECH DETECTED above -40 dBFS. The track was cleaned but NOT
+    normalised: it stays at the level it was recorded.
+*** GAIN CAPPED: speech measured -62.0 LUFS and wanted +46.0 dB; applied +20.0 dB.
+*** LITTLE SPEECH: only 0:08.400 of this track is above the gate, so its
+    level was set from very little evidence.
+```
+
+Both unusual outcomes get a `***` marker, because both mean the track in
+`final.mp4` is not where the loudness target says it should be — and finding
+that out by ear halfway through an edit is expensive.
+
 ### RNNoise
 
 `arnndn` is better than spectral subtraction on fan noise, room tone and a
@@ -587,6 +646,34 @@ With a background the grid is composited with `overlay` rather than `xstack`,
 because `xstack` cannot blend alpha. That is real per-frame work that the plain
 path does not do, so expect the grid pass to be slower — and with `--hw` the
 filter graph, not the encoder, becomes the bottleneck.
+
+### `--layout fill|fit`
+
+Two 16:9 tracks cannot tile a 16:9 frame. Side by side, each cell is 960×1080 —
+taller than it is wide — so something has to give.
+
+| | |
+|---|---|
+| `fill` *(default)* | Crop each tile to its cell, centred. The frame is full of picture; the sides of each shot are lost. |
+| `fit` | Keep the whole shot, letterboxed. Nothing is cropped; there are bars. |
+
+The first version only did `fit`, and the bars were black. Two things changed:
+
+- **The bars are the frame colour**, `#101014`, not black. Black reads as a
+  broken video rather than a deliberate frame.
+- **With `--background`, the backdrop shows around the picture.** That needs
+  more than padding: a padded tile is a rectangle of flat colour that hides the
+  backdrop behind it. So under `fit` a tile occupies only the rectangle its own
+  picture fills, and its rounded-corner mask is cut to that rectangle rather
+  than to the cell — otherwise the corners would be rounded around the black
+  bars instead of around the shot.
+
+This is why masks are built per tile. Under `fill` they are all the same and
+one is drawn and reused; under `fit`, two people recording at different
+resolutions genuinely need different ones.
+
+The same choice applies to 3–6 person grids, and labels follow the picture, not
+the cell, so a name always sits on the shot.
 
 ### `--labels`
 
@@ -675,7 +762,7 @@ planned segment must not be. A filter graph that runs without error but places
 somebody two seconds out produces a file that plays perfectly and is useless,
 and only measuring the result catches it. Needs ffmpeg on your PATH.
 
-`npm test` runs every offline suite: **295 assertions**, no network and no
+`npm test` runs every offline suite: **373 assertions**, no network and no
 ffmpeg. `npm run test:all` adds the ffmpeg one.
 
 `npm run test:render` also draws real label PNGs, because a label that measures
@@ -1488,8 +1575,48 @@ FFMPEG_PATH=/nope/ffmpeg npm run render -- <sessionId> --dry-run
 
 should refuse clearly rather than failing later mid-encode.
 
+### J. Layout
+
+```bash
+npm run render -- <sessionId> --sample 20s --out /tmp/fill
+npm run render -- <sessionId> --sample 20s --layout fit --out /tmp/fit
+```
+
+With two people, `fill` should be a full frame of picture and `fit` should have
+bars above and below each tile. Check the bars are dark grey, **not black**.
+Then add `--background '#301030'` to the `fit` run: the purple should show
+around each tile, not just at the frame edge.
+
+### K. Quiet and noisy tracks
+
+The console says what the enhancer decided, per person:
+
+```
+gideon-akinlotan: speech at -28.03 LUFS, +12.0 dB (241.9s speech)
+w1: speech at -32.89 LUFS, +16.9 dB (54.5s speech)
+```
+
+Worth comparing against the old whole-track numbers for the same session:
+`w1` measured −39.4 LUFS over the whole track and **−32.9 across its speech
+alone**, so gating saved it 6.5 dB of gain it did not need — most of its length
+is silence and room noise.
+
+To see the cap and the no-speech path, render a session where somebody barely
+spoke, or force it:
+
+```bash
+npm run render -- <sessionId> --sample 20s --max-gain 3
+```
+
+Every track should report `*** GAIN CAPPED ***` and sound obviously quiet. And
+a `--sample` window that lands inside somebody's crash gap should report
+`*** NO SPEECH DETECTED ***` for them rather than lifting the silence.
+
 ### What I would like to know from your run
 
+- Is `fill` right as the default, or do you want the whole shot kept?
+- Is 20 dB the right ceiling? `w1` wanted 16.9, so a real quiet track would sit
+  close to it.
 - Does the quiet warning fire when it should and stay quiet when it should?
   −30 dBFS is a guess at the line; it is one constant to move.
 - Is `light` inaudible as processing on your voices, and is `strong` usable at
