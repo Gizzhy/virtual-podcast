@@ -112,6 +112,33 @@ export function parseNudge(value: string): { readonly name: string; readonly off
  * of the flag is to fix one person by ear, so a typo that silently nudges
  * nobody would send you back to re-watch a render that did not change.
  */
+/**
+ * Make every participant's slug unique.
+ *
+ * A slug is a file name (`tracks/<slug>.mp4`) and the name --nudge addresses,
+ * so two people who share one are not a cosmetic problem: the second track
+ * silently overwrites the first, the grid shows the same person twice, and
+ * neither of them can be nudged. Two guests called "Sam", or one person who
+ * joined from a laptop and a phone, is all it takes.
+ *
+ * The first keeps the bare slug and the rest are numbered in participant
+ * order, so a session where nobody clashes is completely unaffected.
+ */
+export function uniqueSlugs(slugs: readonly string[]): string[] {
+  const used = new Set<string>();
+  return slugs.map((slug) => {
+    if (!used.has(slug)) {
+      used.add(slug);
+      return slug;
+    }
+    let suffix = 2;
+    while (used.has(`${slug}-${suffix}`)) suffix += 1;
+    const unique = `${slug}-${suffix}`;
+    used.add(unique);
+    return unique;
+  });
+}
+
 export function resolveNudges(
   values: readonly string[],
   participants: readonly { readonly slug: string; readonly displayName: string }[],
@@ -132,6 +159,7 @@ export function resolveNudges(
 
 function planParticipant(
   participant: ParticipantTimeline,
+  slug: string,
   durations: ReadonlyMap<string, number>,
   nudgeMs: number,
 ): Omit<ParticipantPlan, 'pieces'> & { pieces: Piece[]; cursorMs: number } {
@@ -204,7 +232,7 @@ function planParticipant(
   return {
     participantUid: participant.participantUid,
     displayName: participant.displayName,
-    slug: slugify(participant.displayName),
+    slug,
     nudgeMs,
     pieces,
     recordedMs,
@@ -233,9 +261,15 @@ export function buildRenderPlan(
 ): RenderPlan {
   const nudges = options.nudges ?? new Map<string, number>();
 
-  const drafts = timeline.participants.map((participant) =>
-    planParticipant(participant, durations, nudges.get(slugify(participant.displayName)) ?? 0),
+  // Slugs are settled before anything else: they name the files each track is
+  // written to, so a clash has to be resolved before the plan refers to them.
+  const slugs = uniqueSlugs(
+    timeline.participants.map((participant) => slugify(participant.displayName)),
   );
+  const drafts = timeline.participants.map((participant, index) => {
+    const slug = slugs[index] ?? slugify(participant.displayName);
+    return planParticipant(participant, slug, durations, nudges.get(slug) ?? 0);
+  });
 
   // Every track gets the same length, so the set can be dropped onto one
   // timeline in an editor without aligning anything by hand.
@@ -405,6 +439,18 @@ export function defaultSampleStart(durationMs: number, sampleMs: number): number
  * before recording is flagged again afterwards rather than quietly passing.
  */
 export const QUIET_TRACK_PEAK_DB = -30;
+
+/**
+ * At or above full scale, samples were lost on the way in.
+ *
+ * The opposite end of trackIsQuiet, and the worse one: a quiet track can be
+ * raised afterwards, a clipped one cannot be repaired at all.
+ */
+export const CLIPPED_TRACK_PEAK_DB = -0.1;
+
+export function trackIsClipped(micPeakDb: number | null): boolean {
+  return micPeakDb !== null && micPeakDb >= CLIPPED_TRACK_PEAK_DB;
+}
 
 export function trackIsQuiet(micPeakDb: number | null): boolean {
   return micPeakDb !== null && micPeakDb < QUIET_TRACK_PEAK_DB;

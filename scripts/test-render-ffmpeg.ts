@@ -391,7 +391,12 @@ async function main(): Promise<void> {
         { label: `rendering ${participant.slug}` },
       );
       outputs.set(participant.slug, result);
-      tiles.push({ slug: participant.slug, mp4: result.mp4 });
+      tiles.push({
+        slug: participant.slug,
+        mp4: result.mp4,
+        width: canvas.width,
+        height: canvas.height,
+      });
       console.log(`${DIM}rendered ${participant.slug} at ${canvas.width}x${canvas.height}${RESET}`);
     }
 
@@ -870,7 +875,7 @@ async function main(): Promise<void> {
       // The sources here are 16:9 and the cells are 8:9, so this is the real
       // case: two widescreen tracks that cannot tile a widescreen frame.
       {
-        const sized = tiles.map((tile) => ({ ...tile, width: 1280, height: 720 }));
+        const sized = tiles;
 
         const filled = path.join(outDir, 'final-fill.mp4');
         await runFfmpeg(

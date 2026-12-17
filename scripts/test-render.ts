@@ -63,7 +63,9 @@ import {
   parseNudge,
   resolveNudges,
   sliceRenderPlan,
+  trackIsClipped,
   trackIsQuiet,
+  uniqueSlugs,
   xstackLayout,
   QUIET_TRACK_PEAK_DB,
   type ParticipantPlan,
@@ -773,9 +775,11 @@ async function main(): Promise<void> {
   // ── Grid assembly ───────────────────────────────────────────────────────
   {
     const tiles = [
-      { slug: 'alex', mp4: 'a.mp4', displayName: 'Alex' },
-      { slug: 'sam', mp4: 's.mp4', displayName: 'Sam' },
+      { slug: 'alex', mp4: 'a.mp4', displayName: 'Alex', width: 1920, height: 1080 },
+      { slug: 'sam', mp4: 's.mp4', displayName: 'Sam', width: 1920, height: 1080 },
     ];
+    // Same tiles, shape unknown: `fit` has nothing to fit and falls back.
+    const unsized = tiles.map((tile) => ({ ...tile, width: 0, height: 0 }));
     const geometry: RenderGeometry = { width: 1920, height: 1080, fps: 30, sampleRate: 48_000 };
 
     const plain = gridArgs(tiles, 10_000, 'out.mp4', geometry).join(' ');
@@ -854,8 +858,14 @@ async function main(): Promise<void> {
       JSON.stringify(tileRects(sized, geometry, 24, 'fill')) ===
         JSON.stringify(cellBoxes(2, geometry, 24)));
     check('fit: a track of unknown size falls back to its cell',
-      JSON.stringify(tileRects(tiles, geometry, 24, 'fit')) ===
+      JSON.stringify(tileRects(unsized, geometry, 24, 'fit')) ===
         JSON.stringify(cellBoxes(2, geometry, 24)));
+    // The bug this guards: the render script knew each track's size and
+    // never passed it, so every fitted tile fell back to its cell and the
+    // bars ended up inside the rounded corners, hiding the background.
+    check('fit: a tile that knows its shape does NOT fill its cell',
+      tileRects(sized, geometry, 24, 'fit')[0]?.height !==
+        cellBoxes(2, geometry, 24)[0]?.height);
     check('fit: every rect is even, so chroma lands on whole samples',
       rects.every((r) => r.x % 2 === 0 && r.y % 2 === 0 && r.width % 2 === 0 && r.height % 2 === 0));
 
@@ -1165,6 +1175,40 @@ async function main(): Promise<void> {
 
   // ── Quiet tracks ────────────────────────────────────────────────────────
   {
+    // Two people with one name is not cosmetic: a slug is a file name and the
+    // name --nudge addresses, so a clash overwrites a track and makes one of
+    // them unaddressable.
+    check('slugs: untouched when nobody clashes',
+      JSON.stringify(uniqueSlugs(['alex', 'sam'])) === JSON.stringify(['alex', 'sam']));
+    check('slugs: a clash is numbered from the second',
+      JSON.stringify(uniqueSlugs(['sam', 'sam'])) === JSON.stringify(['sam', 'sam-2']));
+    check('slugs: three of a kind keep counting',
+      JSON.stringify(uniqueSlugs(['sam', 'sam', 'sam'])) ===
+        JSON.stringify(['sam', 'sam-2', 'sam-3']));
+    check('slugs: a name that already looks numbered does not collide',
+      JSON.stringify(uniqueSlugs(['sam', 'sam-2', 'sam'])) ===
+        JSON.stringify(['sam', 'sam-2', 'sam-3']),
+      JSON.stringify(uniqueSlugs(['sam', 'sam-2', 'sam'])));
+
+    const twins = plan(
+      [
+        track({ id: 'a', participantUid: 'uid-a', displayName: 'Gideon Akinlotan' }),
+        track({ id: 'b', participantUid: 'uid-b', displayName: 'Gideon Akinlotan' }),
+      ],
+      { a: 60_000, b: 60_000 },
+    );
+    check('slugs: two people with one name get different tracks',
+      twins.participants[0]?.slug !== twins.participants[1]?.slug,
+      twins.participants.map((p) => p.slug).join(', '));
+    check('slugs: and both keep their real display name',
+      twins.participants.every((p) => p.displayName === 'Gideon Akinlotan'));
+
+    check('clipping: an unmeasured track is not accused', !trackIsClipped(null));
+    check('clipping: a healthy level passes', !trackIsClipped(-11.7));
+    check('clipping: full scale is clipping', trackIsClipped(0));
+    check('clipping: above full scale certainly is', trackIsClipped(13.8));
+    check('clipping: a clipped track is not also called quiet', !trackIsQuiet(13.8));
+
     check('quiet: an unmeasured track is not accused', !trackIsQuiet(null));
     check('quiet: a healthy level passes', !trackIsQuiet(-12));
     check('quiet: the threshold itself passes', !trackIsQuiet(QUIET_TRACK_PEAK_DB));

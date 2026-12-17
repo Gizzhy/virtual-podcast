@@ -104,7 +104,9 @@ import {
   defaultSampleStart,
   resolveNudges,
   sliceRenderPlan,
+  trackIsClipped,
   trackIsQuiet,
+  uniqueSlugs,
   QUIET_TRACK_PEAK_DB,
   type ParticipantPlan,
   type RenderPlan,
@@ -972,6 +974,12 @@ function buildReport(
     );
     if (participant.micPeakDb === null) {
       lines.push('  microphone level: not measured (recorded before levels were tracked)');
+    } else if (trackIsClipped(participant.micPeakDb)) {
+      lines.push(
+        `  *** CLIPPED TRACK: microphone peaked at ${participant.micPeakDb.toFixed(1)} dBFS, ` +
+          'at or above full scale. Samples were lost on the way in and cannot be ' +
+          'recovered; the input level was too high at the interface.',
+      );
     } else if (trackIsQuiet(participant.micPeakDb)) {
       lines.push(
         `  *** QUIET TRACK: microphone peaked at ${participant.micPeakDb.toFixed(1)} dBFS, ` +
@@ -1170,9 +1178,9 @@ async function main(): Promise<void> {
 
   const nudges = resolveNudges(
     options.nudges,
-    timeline.participants.map((participant) => ({
-      slug: slugify(participant.displayName),
-      displayName: participant.displayName,
+    uniqueSlugs(timeline.participants.map((p) => slugify(p.displayName))).map((slug, index) => ({
+      slug,
+      displayName: timeline.participants[index]?.displayName ?? slug,
     })),
   );
   for (const [slug, offsetMs] of nudges) {
@@ -1294,6 +1302,12 @@ async function main(): Promise<void> {
       slug: participant.slug,
       mp4: output.mp4,
       displayName: participant.displayName,
+      // The track's own size, which is what --layout fit needs to work out
+      // the rectangle the picture actually fills. Without it a fitted tile
+      // falls back to its whole cell and the bars end up INSIDE the rounded
+      // corners, hiding the background instead of letting it through.
+      width: canvas.width,
+      height: canvas.height,
     });
     written.push(output.mp4, output.wav);
   }

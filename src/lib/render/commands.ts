@@ -271,9 +271,19 @@ export interface GridTile {
   readonly mp4: string;
   /** Shown by --labels. Falls back to the slug. */
   readonly displayName?: string;
-  /** The rendered track's own size, so `fit` knows what shape it is. */
-  readonly width?: number;
-  readonly height?: number;
+  /**
+   * The rendered track's own size.
+   *
+   * Required, not optional, and that is deliberate. It was optional once, and
+   * the render script simply never passed it: every fitted tile silently fell
+   * back to its whole cell, so the bars ended up INSIDE the rounded corners
+   * and hid the background instead of letting it through. The end-to-end test
+   * passed throughout, because the test built its tiles by hand and supplied
+   * what the real caller had forgotten. Making it required moves that class of
+   * mistake to compile time.
+   */
+  readonly width: number;
+  readonly height: number;
 }
 
 /**
@@ -321,6 +331,9 @@ export function tileRects(
   return boxes.map((box, index) => {
     const tile = tiles[index];
     if (!tile?.width || !tile.height) return box;
+    // Falling back to the cell is still right for a zero or missing size --
+    // a tile of unknown shape cannot be fitted -- but it is now unreachable
+    // from the render script, which always knows.
     const scale = Math.min(box.width / tile.width, box.height / tile.height);
     const width = even(tile.width * scale);
     const height = even(tile.height * scale);

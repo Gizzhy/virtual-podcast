@@ -668,6 +668,13 @@ The first version only did `fit`, and the bars were black. Two things changed:
   than to the cell — otherwise the corners would be rounded around the black
   bars instead of around the shot.
 
+Tiles therefore carry their own `width` and `height`, and those fields are
+**required** rather than optional. They were optional once and the render
+script simply never passed them: every fitted tile fell back to its whole cell,
+so the bars sat *inside* the rounded corners and hid the background instead of
+letting it through. The end-to-end test passed the whole time, because the test
+built its tiles by hand and supplied what the real caller had forgotten.
+
 This is why masks are built per tile. Under `fill` they are all the same and
 one is drawn and reused; under `fit`, two people recording at different
 resolutions genuinely need different ones.
@@ -762,7 +769,7 @@ planned segment must not be. A filter graph that runs without error but places
 somebody two seconds out produces a file that plays perfectly and is useless,
 and only measuring the result catches it. Needs ffmpeg on your PATH.
 
-`npm test` runs every offline suite: **373 assertions**, no network and no
+`npm test` runs every offline suite: **385 assertions**, no network and no
 ffmpeg. `npm run test:all` adds the ffmpeg one.
 
 `npm run test:render` also draws real label PNGs, because a label that measures
@@ -813,6 +820,17 @@ condition of entry, and because AGC is off the mic meter shows clipping
 explicitly — input level is yours to set at the interface.
 
 ---
+
+## Two people, one name
+
+A participant's slug is a file name (`tracks/<slug>.mp4`) and the name
+`--nudge` addresses. Two guests called "Sam", or one person who joined from a
+laptop and a phone, used to collide: the second track silently overwrote the
+first, the grid showed the same person twice, and neither could be nudged.
+
+The first keeps the bare slug and the rest are numbered in participant order —
+`gideon-akinlotan`, `gideon-akinlotan-2` — so a session where nobody clashes is
+completely unaffected. Display names are left alone; only the slug changes.
 
 ## Mic level, caught in the green room
 
@@ -870,6 +888,13 @@ participant's entry with:
 
 ```
 *** QUIET TRACK: microphone peaked at -42.0 dBFS, below -30. ***
+```
+
+The other end is flagged too. A track that peaked at or above 0 dBFS was
+clipped on the way in, and unlike a quiet track it cannot be repaired:
+
+```
+*** CLIPPED TRACK: microphone peaked at 13.8 dBFS, at or above full scale.
 ```
 
 Tracks recorded before this existed migrate to `null`, not to a guessed number:
