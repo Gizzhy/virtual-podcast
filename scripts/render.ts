@@ -38,6 +38,13 @@
  *                          times quicker for a bigger file.
  *   --crf <n>              x264 quality, 0-51 (default 18). The grid uses
  *                          two steps lighter than this.
+ *   --hw                   encode with Apple VideoToolbox instead of libx264.
+ *                          Several times faster; falls back to libx264 with a
+ *                          message if the hardware encoder is not usable.
+ *
+ * Per-person tracks keep each person's own recorded resolution -- 720p stays
+ * 720p. --height and --fps shape final.mp4, which has to fit everybody into
+ * one frame and so is the only output that scales.
  *   --tracks-only          skip the grid
  *   --purge                delete this session's objects from R2 afterwards
  *   --yes                  do not ask before purging
@@ -45,6 +52,7 @@
  *   --dry-run              print the plan and stop
  *   --verbose              show ffmpeg's own output
  */
+import { spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { mkdir, rm, writeFile, stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline/promises';
@@ -74,8 +82,10 @@ import {
 } from '../src/lib/render/plan';
 import {
   gridArgs,
+  nativeCanvas,
   participantArgs,
   remuxArgs,
+  HARDWARE_ENCODER,
   type GridTile,
   type ParticipantOutputs,
   type RenderGeometry,
@@ -97,6 +107,7 @@ interface Options {
   readonly height: number;
   readonly preset: string;
   readonly crf: number;
+  readonly hardware: boolean;
   readonly tracksOnly: boolean;
   readonly purge: boolean;
   readonly assumeYes: boolean;
@@ -113,6 +124,7 @@ function parseArgs(argv: readonly string[]): Options {
   let height = 1080;
   let preset = 'medium';
   let crf = 18;
+  let hardware = false;
   let tracksOnly = false;
   let purge = false;
   let assumeYes = false;
@@ -153,6 +165,9 @@ function parseArgs(argv: readonly string[]): Options {
       case '--crf':
         crf = Number(next(index, arg));
         index += 1;
+        break;
+      case '--hw':
+        hardware = true;
         break;
       case '--tracks-only':
         tracksOnly = true;
@@ -203,6 +218,7 @@ function parseArgs(argv: readonly string[]): Options {
     height: Math.round(height / 2) * 2,
     preset,
     crf,
+    hardware,
     tracksOnly,
     purge,
     assumeYes,
@@ -210,6 +226,69 @@ function parseArgs(argv: readonly string[]): Options {
     dryRun,
     verbose,
   };
+}
+
+/**
+ * Is the VideoToolbox encoder actually usable here?
+ *
+ * Two checks, because being listed is not the same as working: ffmpeg is built
+ * with the encoder on every mac, but it can still fail at run time — inside a
+ * VM, or on a machine whose media engine is busy. A tenth of a second of real
+ * encoding settles it before a multi-hour render finds out the hard way.
+ */
+async function hardwareEncoderUsable(): Promise<{ usable: boolean; reason: string }> {
+  if (process.platform !== 'darwin') {
+    return { usable: false, reason: `VideoToolbox is macOS only, and this is ${process.platform}` };
+  }
+  try {
+    const listed = await ffmpegEncoders();
+    if (!listed.includes(HARDWARE_ENCODER)) {
+      return { usable: false, reason: `this ffmpeg build has no ${HARDWARE_ENCODER}` };
+    }
+  } catch (cause) {
+    return { usable: false, reason: cause instanceof Error ? cause.message : String(cause) };
+  }
+  try {
+    await runFfmpeg([
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=black:s=128x128:r=30',
+      '-t',
+      '0.2',
+      '-c:v',
+      HARDWARE_ENCODER,
+      '-allow_sw',
+      '1',
+      '-f',
+      'null',
+      '-',
+    ]);
+    return { usable: true, reason: '' };
+  } catch (cause) {
+    return {
+      usable: false,
+      reason: `a trial encode failed: ${cause instanceof Error ? cause.message.split('\n')[0] : String(cause)}`,
+    };
+  }
+}
+
+function ffmpegEncoders(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', ['-hide_banner', '-encoders']);
+    let stdout = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.on('error', (cause: NodeJS.ErrnoException) => {
+      reject(
+        cause.code === 'ENOENT'
+          ? new FfmpegMissingError('ffmpeg is not on your PATH. Install it with: brew install ffmpeg')
+          : cause,
+      );
+    });
+    child.on('close', () => resolve(stdout));
+  });
 }
 
 function formatMs(ms: number): string {
@@ -252,11 +331,29 @@ async function remux(source: string, destination: string, verbose: boolean): Pro
   });
 }
 
-async function probeDurationMs(file: string): Promise<number | null> {
+interface ProbedFile {
+  readonly durationMs: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * Measure a downloaded file.
+ *
+ * Dimensions come from the file rather than the track document because the
+ * document records what capture asked for, and a camera that dropped
+ * resolution mid-session will have delivered something else.
+ */
+async function probeFile(file: string): Promise<ProbedFile | null> {
   const result = await probe(file);
   const duration = Number(result.format.duration);
   if (!Number.isFinite(duration) || duration <= 0) return null;
-  return Math.round(duration * 1_000);
+  const video = result.streams.find((stream) => stream.codec_type === 'video');
+  return {
+    durationMs: Math.round(duration * 1_000),
+    width: video?.width ?? 0,
+    height: video?.height ?? 0,
+  };
 }
 
 async function renderParticipant(
@@ -298,6 +395,7 @@ function buildReport(
   originServer: number,
   rendered: readonly string[],
   sizes: ReadonlyMap<string, number>,
+  canvases: ReadonlyMap<string, { width: number; height: number }> = new Map(),
 ): string {
   const lines: string[] = [];
   lines.push(`Session ${plan.sessionId}`);
@@ -309,9 +407,11 @@ function buildReport(
   for (const participant of plan.participants) {
     lines.push(`${participant.displayName}  [${participant.slug}]`);
     const segments = participant.pieces.filter((piece) => piece.kind === 'segment');
+    const canvas = canvases.get(participant.slug);
     lines.push(
       `  recorded ${formatMs(participant.recordedMs)} · black ${formatMs(participant.blackMs)} · ` +
-        `${segments.length} segment(s)`,
+        `${segments.length} segment(s)` +
+        (canvas ? ` · track rendered at ${canvas.width}x${canvas.height}` : ''),
     );
     lines.push(
       `  clock uncertainty +/-${participant.uncertaintyMs}ms` +
@@ -424,6 +524,23 @@ async function main(): Promise<void> {
     'FIREBASE_PRIVATE_KEY',
   ]);
 
+  // Settle the encoder before anything is downloaded: finding out that
+  // VideoToolbox is unusable should cost a fifth of a second, not a render.
+  let hardware = false;
+  if (options.hardware) {
+    const probed = await hardwareEncoderUsable();
+    hardware = probed.usable;
+    if (hardware) {
+      console.log(`${GREEN}--hw${RESET} encoding with ${HARDWARE_ENCODER}`);
+    } else {
+      console.log(
+        `${YELLOW}--hw requested but unavailable: ${probed.reason}.${RESET}\n` +
+          `${DIM}Falling back to libx264 at preset ${options.preset}. ` +
+          `The render will still finish, it will just take longer.${RESET}`,
+      );
+    }
+  }
+
   const geometry: RenderGeometry = {
     width: Math.round((options.height * 16) / 9 / 2) * 2,
     height: options.height,
@@ -431,6 +548,7 @@ async function main(): Promise<void> {
     sampleRate: 48_000,
     preset: options.preset,
     crf: options.crf,
+    hardware,
   };
 
   console.log(`${BOLD}Session ${options.sessionId}${RESET}`);
@@ -494,6 +612,7 @@ async function main(): Promise<void> {
   const files = new Map<string, string>();
   const sizes = new Map<string, number>();
   const durations = new Map<string, number>();
+  const measured = new Map<string, ProbedFile>();
   const usable = tracks.filter(
     (track) => track.state === 'complete' && track.bytesUploaded > 0 && track.r2Key.length > 0,
   );
@@ -507,14 +626,18 @@ async function main(): Promise<void> {
 
     const remuxed = path.join(downloadDir, `${label}.remux.mkv`);
     await remux(raw, remuxed, options.verbose);
-    const durationMs = await probeDurationMs(remuxed);
-    if (durationMs === null) {
+    const probed = await probeFile(remuxed);
+    if (probed === null) {
       console.log(`${RED}  ${label}: ffprobe found no duration; skipping this segment${RESET}`);
       continue;
     }
     files.set(track.id, remuxed);
-    durations.set(track.id, durationMs);
-    console.log(`${DIM}  ${label}: ${formatBytes(size)}, ${formatMs(durationMs)}${RESET}`);
+    durations.set(track.id, probed.durationMs);
+    measured.set(track.id, probed);
+    console.log(
+      `${DIM}  ${label}: ${formatBytes(size)}, ${formatMs(probed.durationMs)}, ` +
+        `${probed.width}x${probed.height}${RESET}`,
+    );
   }
 
   const plan = buildRenderPlan(timeline, durations, { nudges });
@@ -526,9 +649,31 @@ async function main(): Promise<void> {
 
   const written: string[] = [];
   const rendered: GridTile[] = [];
+  const canvases = new Map<string, { width: number; height: number }>();
   for (const participant of renderable) {
-    console.log(`${BOLD}rendering ${participant.slug}${RESET} ${DIM}(${participant.pieces.length} piece(s))${RESET}`);
-    const output = await renderParticipant(participant, files, options.outDir, geometry, options.verbose);
+    // Their own recorded resolution, not the output height: 720p stays 720p.
+    // These are the files that get edited, and upscaling invents detail while
+    // tripling the size. Only the grid scales, because it has to fit everybody
+    // into one frame.
+    const canvas = nativeCanvas(
+      participant.pieces
+        .filter((piece) => piece.kind === 'segment')
+        .map((piece) => measured.get(piece.trackId))
+        .filter((probed): probed is ProbedFile => probed !== undefined),
+      geometry,
+    );
+    canvases.set(participant.slug, canvas);
+    console.log(
+      `${BOLD}rendering ${participant.slug}${RESET} ` +
+        `${DIM}(${participant.pieces.length} piece(s), ${canvas.width}x${canvas.height})${RESET}`,
+    );
+    const output = await renderParticipant(
+      participant,
+      files,
+      options.outDir,
+      { ...geometry, width: canvas.width, height: canvas.height },
+      options.verbose,
+    );
     rendered.push({ slug: participant.slug, mp4: output.mp4 });
     written.push(output.mp4, output.wav);
   }
@@ -539,7 +684,7 @@ async function main(): Promise<void> {
   }
 
   const reportPath = path.join(options.outDir, 'report.txt');
-  const report = buildReport(plan, timeline.originServer, written, sizes);
+  const report = buildReport(plan, timeline.originServer, written, sizes, canvases);
   await writeFile(reportPath, `${report}\n`, 'utf8');
   console.log(`\n${report}`);
   console.log(`\n${GREEN}Done.${RESET} Report written to ${reportPath}`);

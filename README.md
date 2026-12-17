@@ -309,15 +309,33 @@ renders/<sessionId>/
 | `--out <dir>` | Where to write. Default `renders/<sessionId>`. |
 | `--nudge "<name>=<ms>"` | Shift one person. Repeatable. See below. |
 | `--fps <n>` | Output frame rate. Default 30. |
-| `--height <n>` | Output height. Default 1080; width follows at 16:9. |
+| `--height <n>` | Height of `final.mp4`. Default 1080; width follows at 16:9. |
 | `--preset <name>` | x264 preset. Default `medium`. See "How long it takes". |
-| `--crf <n>` | x264 quality, 0–51. Default 18. The grid uses two steps lighter. |
+| `--crf <n>` | Quality, 0–51. Default 18. The grid uses two steps lighter. |
+| `--hw` | Encode with Apple VideoToolbox. Falls back with a message. |
 | `--tracks-only` | Skip the grid. |
 | `--purge` | Delete this session's objects from R2 afterwards. Asks first. |
 | `--yes` | Do not ask before purging. |
 | `--keep-downloads` | Keep the downloaded originals. |
 | `--dry-run` | Print the plan and stop. Downloads nothing. |
 | `--verbose` | Show ffmpeg's own output. |
+
+### Resolution: tracks native, grid 1080p
+
+Per-person tracks keep **each person's own recorded resolution**. Someone who
+recorded at 720p gets a 720p track. These are the files you edit, and upscaling
+them to 1080p invents detail that is not there while roughly tripling the file
+size — on a real 8:41 session, 720p sources upscaled to 1080p came out at
+544 MB and 822 MB.
+
+Only `final.mp4` scales, because it has to fit everybody into one frame. So
+`--height` and `--fps` shape the grid; they do not touch the separate tracks.
+
+A person with several segments can have several resolutions, from a mid-session
+drop or a different camera after rejoining. Their canvas is the largest of each
+dimension, so nothing is ever downscaled and a smaller segment is letterboxed
+into it. The sizes come from probing the downloaded files, not from the track
+documents, which record what capture *asked* for.
 
 ### One track per person
 
@@ -410,6 +428,39 @@ The default is `medium` because these are editing masters and the encode
 happens once. If you are iterating — checking alignment, trying a `--nudge` —
 use `--preset veryfast` and switch back for the keeper. At crf 18 from an
 8 Mbps webcam source the difference is not something you will see in an edit.
+
+### `--hw`: encode on the media engine
+
+```
+npm run render -- <sessionId> --hw
+```
+
+Uses `h264_videotoolbox` — Apple's hardware encoder — instead of libx264. It is
+dramatically faster and barely touches the CPU, at a quality libx264 would beat
+for the same file size. For webcam sources that is usually a trade worth making.
+
+`--crf` still works: the value is mapped onto VideoToolbox's 1–100 quality
+scale, which runs the other way. It is a mapping, not an equivalence — the same
+number will not produce the same file size under both encoders.
+
+Availability is settled **before** anything is downloaded, by listing the
+encoders and then running a fifth of a second of real encoding. Being listed is
+not the same as working: ffmpeg ships the encoder on every mac but it can still
+fail inside a VM. If it is not usable, the run says why and continues on
+libx264 rather than stopping:
+
+```
+--hw requested but unavailable: a trial encode failed: ...
+Falling back to libx264 at preset medium. The render will still finish, it will
+just take longer.
+```
+
+On a non-mac it says so plainly and falls back.
+
+`npm run test:render:ffmpeg` renders the same session both ways and checks that
+the hardware output is H.264 at the same resolution and length — and that every
+gap is still silent at the same place, because an encoder swap must not move
+anything.
 
 ### Tests
 
@@ -977,7 +1028,9 @@ Needs ffmpeg: `brew install ffmpeg`.
 6. `npm run render -- <sessionId>`
 7. Open `tracks/<name>.mp4` for each person. Each must be one continuous
    track, the same length as everybody else's, black where that person was
-   away rather than cutting their later material earlier.
+   away rather than cutting their later material earlier. Check the
+   resolution: it should be what that person actually recorded, not 1080p.
+   `final.mp4` is the only output that should be 1080p.
 8. Drop all the per-person tracks onto one timeline in your editor with every
    clip at 00:00. They must line up with no manual nudging: that is the whole
    point of the clock offset.
@@ -998,9 +1051,17 @@ Needs ffmpeg: `brew install ffmpeg`.
 13. Confirm the nudge moved their whole track: a fragmented person's gap must
     be the same length as before, just shifted.
 
-### E. Purging
+### E. Hardware encoding
 
-14. Only once you are happy with the render and have the files somewhere safe:
+14. `npm run render -- <sessionId> --hw --out renders/hw-test`. The first line
+    should confirm `h264_videotoolbox`.
+15. Compare it against the software render: same length, same resolution, and
+    no drift between the two. Judge the quality by eye at the size you will
+    actually edit at.
+
+### F. Purging
+
+16. Only once you are happy with the render and have the files somewhere safe:
     `npm run render -- <sessionId> --purge`. It lists exactly what it will
     delete and asks before doing it. Check the list is this session only.
 
@@ -1016,3 +1077,4 @@ Needs ffmpeg: `brew install ffmpeg`.
   rather it only produced the separate tracks?
 - Is `--nudge` granular enough, or do you want it on segments as well as whole
   people?
+- Is `--hw` quality good enough to be the default, or should it stay opt-in?

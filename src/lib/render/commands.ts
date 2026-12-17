@@ -24,6 +24,15 @@ export interface RenderGeometry {
    */
   readonly preset?: string;
   readonly crf?: number;
+  /**
+   * Encode with Apple's VideoToolbox block instead of libx264.
+   *
+   * Several times faster and effectively free in CPU terms, at a quality
+   * libx264 would beat for the same file size. For editing masters cut from an
+   * 8 Mbps webcam source that trade is usually worth making; for the keeper
+   * render it may not be.
+   */
+  readonly hardware?: boolean;
 }
 
 export const DEFAULT_GEOMETRY: RenderGeometry = {
@@ -33,7 +42,82 @@ export const DEFAULT_GEOMETRY: RenderGeometry = {
   sampleRate: 48_000,
   preset: 'medium',
   crf: 18,
+  hardware: false,
 };
+
+/** The VideoToolbox encoder, when the hardware is there to run it. */
+export const HARDWARE_ENCODER = 'h264_videotoolbox';
+
+/**
+ * Approximate x264 CRF as a VideoToolbox quality value.
+ *
+ * The two scales are unrelated and run in opposite directions: CRF is 0-51
+ * with lower meaning better, VideoToolbox quality is 1-100 with higher meaning
+ * better. This keeps one `--crf` flag meaningful under both encoders rather
+ * than making the flag mean nothing in hardware mode. It is a mapping, not an
+ * equivalence — the same number will not produce the same file size.
+ */
+export function hardwareQuality(crf: number): number {
+  return Math.min(100, Math.max(1, Math.round(100 - crf * 1.8)));
+}
+
+/**
+ * Video encoder arguments.
+ *
+ * `-allow_sw 1` matters: without it VideoToolbox fails outright on a machine
+ * with no hardware encoder rather than falling back to its own software path.
+ */
+export function videoEncoderArgs(geometry: RenderGeometry, crf: number): string[] {
+  if (geometry.hardware) {
+    return [
+      '-c:v',
+      HARDWARE_ENCODER,
+      '-q:v',
+      String(hardwareQuality(crf)),
+      '-profile:v',
+      'high',
+      '-allow_sw',
+      '1',
+      '-pix_fmt',
+      'yuv420p',
+    ];
+  }
+  return [
+    '-c:v',
+    'libx264',
+    '-preset',
+    geometry.preset ?? 'medium',
+    '-crf',
+    String(crf),
+    '-pix_fmt',
+    'yuv420p',
+  ];
+}
+
+/**
+ * The canvas one person's track is rendered at: their own recorded resolution.
+ *
+ * Per-person tracks keep what the camera actually delivered — 720p stays 720p —
+ * because these are the files that get edited, and upscaling them to 1080p
+ * invents detail while tripling the size. Only the grid scales, since it has to
+ * fit everybody into one frame.
+ *
+ * Somebody with several segments can have several resolutions, from a
+ * mid-session drift or a different camera after rejoining. The canvas is the
+ * largest of each dimension, so nothing is ever downscaled and a smaller
+ * segment is letterboxed into it.
+ */
+export function nativeCanvas(
+  sizes: readonly { readonly width: number; readonly height: number }[],
+  fallback: { readonly width: number; readonly height: number },
+): { width: number; height: number } {
+  const usable = sizes.filter((size) => size.width > 0 && size.height > 0);
+  if (usable.length === 0) return { width: even(fallback.width), height: even(fallback.height) };
+  return {
+    width: even(Math.max(...usable.map((size) => size.width))),
+    height: even(Math.max(...usable.map((size) => size.height))),
+  };
+}
 
 /** ffmpeg speaks seconds; everything upstream of it speaks milliseconds. */
 export function seconds(ms: number): string {
@@ -82,7 +166,6 @@ export function participantArgs(
   }
 
   const { width, height, fps, sampleRate } = geometry;
-  const preset = geometry.preset ?? 'medium';
   const crf = geometry.crf ?? 18;
   const args: string[] = ['-y'];
   const filters: string[] = [];
@@ -155,14 +238,7 @@ export function participantArgs(
     '[vout]',
     '-map',
     '[aout]',
-    '-c:v',
-    'libx264',
-    '-preset',
-    preset,
-    '-crf',
-    String(crf),
-    '-pix_fmt',
-    'yuv420p',
+    ...videoEncoderArgs(geometry, crf),
     '-r',
     String(fps),
     '-c:a',
@@ -203,7 +279,6 @@ export function gridArgs(
   if (tiles.length === 0) throw new Error('The grid needs at least one track');
 
   const { width, height, fps } = geometry;
-  const preset = geometry.preset ?? 'medium';
   // The grid is a reference copy, not an editing master, so it is encoded a
   // notch lighter than the per-person tracks.
   const crf = (geometry.crf ?? 18) + 2;
@@ -274,14 +349,7 @@ export function gridArgs(
     '[vout]',
     '-map',
     '[aout]',
-    '-c:v',
-    'libx264',
-    '-preset',
-    preset,
-    '-crf',
-    String(crf),
-    '-pix_fmt',
-    'yuv420p',
+    ...videoEncoderArgs(geometry, crf),
     '-r',
     String(fps),
     '-c:a',

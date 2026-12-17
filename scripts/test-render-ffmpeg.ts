@@ -26,8 +26,11 @@ import { buildSessionTimeline } from '../src/lib/sessions/segments';
 import { buildRenderPlan, type ParticipantPlan } from '../src/lib/render/plan';
 import {
   gridArgs,
+  nativeCanvas,
   participantArgs,
   remuxArgs,
+  videoEncoderArgs,
+  HARDWARE_ENCODER,
   type GridTile,
   type ParticipantOutputs,
   type RenderGeometry,
@@ -167,9 +170,14 @@ async function makeSource(
   ]);
 }
 
-async function probeDurationMs(file: string): Promise<number> {
+async function probeFile(file: string): Promise<{ durationMs: number; width: number; height: number }> {
   const result = await probe(file);
-  return Math.round(Number(result.format.duration) * 1_000);
+  const video = result.streams.find((stream) => stream.codec_type === 'video');
+  return {
+    durationMs: Math.round(Number(result.format.duration) * 1_000),
+    width: video?.width ?? 0,
+    height: video?.height ?? 0,
+  };
 }
 
 function pieceRegions(
@@ -207,6 +215,7 @@ async function main(): Promise<void> {
     // ── Remux, exactly as the render script does ──────────────────────────
     const files = new Map<string, string>();
     const durations = new Map<string, number>();
+    const measured = new Map<string, { durationMs: number; width: number; height: number }>();
     for (const [id, source] of [
       ['t-alex-0', sources.alex0],
       ['t-alex-1', sources.alex1],
@@ -215,7 +224,10 @@ async function main(): Promise<void> {
       const remuxed = path.join(workDir, `${id}.remux.mkv`);
       await runFfmpeg(remuxArgs(source, remuxed));
       files.set(id, remuxed);
-      durations.set(id, await probeDurationMs(remuxed));
+      const probed = await probeFile(remuxed);
+      files.set(id, remuxed);
+      durations.set(id, probed.durationMs);
+      measured.set(id, probed);
     }
     check('remux: every segment survived and has a duration', durations.size === 3,
       [...durations.values()].map((ms) => `${ms}ms`).join(', '));
@@ -256,18 +268,35 @@ async function main(): Promise<void> {
 
     // ── Render ────────────────────────────────────────────────────────────
     const outputs = new Map<string, ParticipantOutputs>();
+    const canvases = new Map<string, { width: number; height: number }>();
     const tiles: GridTile[] = [];
     for (const participant of [alex, sam]) {
       const result: ParticipantOutputs = {
         mp4: path.join(outDir, 'tracks', `${participant.slug}.mp4`),
         wav: path.join(outDir, 'tracks', `${participant.slug}.wav`),
       };
-      await runFfmpeg(participantArgs(participant, files, result, GEOMETRY), {
-        label: `rendering ${participant.slug}`,
-      });
+      // Each person's own recorded resolution, not the grid's.
+      const canvas = nativeCanvas(
+        participant.pieces
+          .filter((piece) => piece.kind === 'segment')
+          .map((piece) => measured.get(piece.trackId))
+          .filter((probed): probed is { durationMs: number; width: number; height: number } =>
+            probed !== undefined,
+          ),
+        GEOMETRY,
+      );
+      canvases.set(participant.slug, canvas);
+      await runFfmpeg(
+        participantArgs(participant, files, result, {
+          ...GEOMETRY,
+          width: canvas.width,
+          height: canvas.height,
+        }),
+        { label: `rendering ${participant.slug}` },
+      );
       outputs.set(participant.slug, result);
       tiles.push({ slug: participant.slug, mp4: result.mp4 });
-      console.log(`${DIM}rendered ${participant.slug}${RESET}`);
+      console.log(`${DIM}rendered ${participant.slug} at ${canvas.width}x${canvas.height}${RESET}`);
     }
 
     // ── The outputs themselves ────────────────────────────────────────────
@@ -279,10 +308,11 @@ async function main(): Promise<void> {
       const audio = probed.streams.find((stream) => stream.codec_type === 'audio');
       const durationMs = Math.round(Number(probed.format.duration) * 1_000);
 
+      const canvas = canvases.get(participant.slug);
       check(
-        `${participant.slug}: 1920x1080`,
-        video?.width === 1920 && video?.height === 1080,
-        `${video?.width}x${video?.height}`,
+        `${participant.slug}: keeps its native recorded resolution`,
+        video?.width === canvas?.width && video?.height === canvas?.height,
+        `${video?.width}x${video?.height}, recorded at ${canvas?.width}x${canvas?.height}`,
       );
       check(`${participant.slug}: H.264`, video?.codec_name === 'h264', video?.codec_name ?? '');
       check(`${participant.slug}: 30 fps constant`, video?.avg_frame_rate === '30/1', video?.avg_frame_rate ?? '');
@@ -350,6 +380,70 @@ async function main(): Promise<void> {
     const mixDuringGap = await meanVolumeDb(final, 4_600, 800);
     check('grid: the mix keeps the person who was still recording', mixDuringGap > -30,
       `${mixDuringGap} dBFS`);
+    // The point of rendering tracks natively: only the grid is 1080p.
+    const samCanvas = canvases.get('sam');
+    check(
+      'grid: scales to 1080p even though the tracks did not',
+      finalVideo?.height === 1080 && samCanvas?.height !== 1080,
+      `grid ${finalVideo?.height}p, sam's track ${samCanvas?.height}p`,
+    );
+
+    // ── Hardware encoding ─────────────────────────────────────────────────
+    const hwProbe = await runFfmpeg([
+      '-f', 'lavfi', '-i', 'color=c=black:s=128x128:r=30', '-t', '0.2',
+      '-c:v', HARDWARE_ENCODER, '-allow_sw', '1', '-f', 'null', '-',
+    ]).then(() => true).catch(() => false);
+
+    if (!hwProbe) {
+      console.log(`${DIM}skipping --hw checks: ${HARDWARE_ENCODER} is not usable here${RESET}`);
+    } else {
+      const canvas = canvases.get('alex');
+      if (!canvas) throw new Error('no canvas for alex');
+      const hwGeometry: RenderGeometry = {
+        ...GEOMETRY,
+        width: canvas.width,
+        height: canvas.height,
+        hardware: true,
+      };
+      const hwOut: ParticipantOutputs = {
+        mp4: path.join(outDir, 'tracks', 'alex-hw.mp4'),
+        wav: path.join(outDir, 'tracks', 'alex-hw.wav'),
+      };
+      const started = Date.now();
+      await runFfmpeg(participantArgs(alex, files, hwOut, hwGeometry), { label: 'alex (hw)' });
+      const hwMs = Date.now() - started;
+
+      const hwProbed = await probe(hwOut.mp4);
+      const hwVideo = hwProbed.streams.find((stream) => stream.codec_type === 'video');
+      check('hw: produces H.264', hwVideo?.codec_name === 'h264', hwVideo?.codec_name ?? '');
+      check(
+        'hw: same resolution as the software render',
+        hwVideo?.width === canvas.width && hwVideo?.height === canvas.height,
+        `${hwVideo?.width}x${hwVideo?.height}`,
+      );
+      check(
+        'hw: same length as the software render',
+        Math.abs(Math.round(Number(hwProbed.format.duration) * 1_000) - plan.durationMs) <= 60,
+      );
+      // Alignment must survive the encoder swap: the gap is still a gap.
+      for (const region of pieceRegions(alex)) {
+        const margin = Math.min(200, region.durationMs / 4);
+        const durationMs = region.durationMs - margin * 2;
+        if (durationMs <= 100) continue;
+        const db = await meanVolumeDb(hwOut.wav, region.startMs + margin, durationMs);
+        check(
+          `hw: ${region.kind} at ${Math.round(region.startMs)}ms is placed the same`,
+          region.kind === 'gap' ? db < -80 : db > -30,
+          `${db} dBFS`,
+        );
+      }
+      console.log(`${DIM}hardware encode of alex took ${hwMs}ms${RESET}`);
+
+      check(
+        'hw: the argument list carries no x264-only options',
+        !videoEncoderArgs(hwGeometry, 18).includes('-crf'),
+      );
+    }
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

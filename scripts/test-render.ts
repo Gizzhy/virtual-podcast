@@ -12,6 +12,13 @@
  */
 import { buildSessionTimeline } from '../src/lib/sessions/segments';
 import {
+  hardwareQuality,
+  nativeCanvas,
+  videoEncoderArgs,
+  HARDWARE_ENCODER,
+  type RenderGeometry,
+} from '../src/lib/render/commands';
+import {
   buildRenderPlan,
   gridLayout,
   parseNudge,
@@ -429,6 +436,75 @@ function main(): void {
       xstackLayout({ cols: 2, rows: 2, blanks: 0 }, 960, 540) === '0_0|960_0|0_540|960_540',
       xstackLayout({ cols: 2, rows: 2, blanks: 0 }, 960, 540),
     );
+  }
+
+  // ── Native resolution for per-person tracks ─────────────────────────────
+  {
+    check(
+      'canvas: one 720p segment stays 720p',
+      JSON.stringify(nativeCanvas([{ width: 1280, height: 720 }], { width: 1920, height: 1080 })) ===
+        JSON.stringify({ width: 1280, height: 720 }),
+    );
+    check(
+      'canvas: 1080p stays 1080p',
+      nativeCanvas([{ width: 1920, height: 1080 }], { width: 1280, height: 720 }).height === 1080,
+    );
+    // A camera that dropped resolution mid-session, or a different camera after
+    // rejoining: take the largest of each dimension so nothing is downscaled.
+    const mixed = nativeCanvas(
+      [
+        { width: 1280, height: 720 },
+        { width: 640, height: 480 },
+      ],
+      { width: 1920, height: 1080 },
+    );
+    check('canvas: mixed sizes take the largest of each dimension',
+      mixed.width === 1280 && mixed.height === 720, `${mixed.width}x${mixed.height}`);
+    check(
+      'canvas: odd dimensions are rounded even for H.264',
+      nativeCanvas([{ width: 1281, height: 721 }], { width: 1920, height: 1080 }).width === 1280,
+    );
+    check(
+      'canvas: nothing measurable falls back',
+      nativeCanvas([{ width: 0, height: 0 }], { width: 1920, height: 1080 }).width === 1920,
+    );
+    check(
+      'canvas: no segments at all falls back',
+      nativeCanvas([], { width: 1280, height: 720 }).height === 720,
+    );
+  }
+
+  // ── Encoder selection ───────────────────────────────────────────────────
+  {
+    const base: RenderGeometry = {
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      sampleRate: 48_000,
+      preset: 'veryfast',
+      crf: 18,
+    };
+    const software = videoEncoderArgs(base, 18).join(' ');
+    check('encoder: software uses libx264 with the preset and crf',
+      software.includes('libx264') && software.includes('veryfast') && software.includes('-crf 18'),
+      software);
+    check('encoder: software never passes VideoToolbox options', !software.includes('allow_sw'));
+
+    const hw = videoEncoderArgs({ ...base, hardware: true }, 18).join(' ');
+    check(`encoder: --hw uses ${HARDWARE_ENCODER}`, hw.includes(HARDWARE_ENCODER), hw);
+    check('encoder: --hw allows the software fallback path', hw.includes('-allow_sw 1'));
+    check('encoder: --hw sends no crf, which it does not understand', !hw.includes('-crf'));
+    check('encoder: --hw sends no x264 preset', !hw.includes('veryfast'));
+
+    // The two quality scales run in opposite directions; the mapping keeps one
+    // --crf flag meaningful under both encoders.
+    check('quality: lower crf maps to higher VideoToolbox quality',
+      hardwareQuality(18) > hardwareQuality(28), `${hardwareQuality(18)} vs ${hardwareQuality(28)}`);
+    check('quality: crf 18 lands in the high range',
+      hardwareQuality(18) >= 60 && hardwareQuality(18) <= 75, String(hardwareQuality(18)));
+    check('quality: clamped to 1-100 at both extremes',
+      hardwareQuality(0) === 100 && hardwareQuality(51) >= 1 && hardwareQuality(51) <= 100,
+      `${hardwareQuality(0)} / ${hardwareQuality(51)}`);
   }
 
   console.log(
