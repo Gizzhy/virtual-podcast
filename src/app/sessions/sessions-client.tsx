@@ -156,14 +156,82 @@ function ParticipantRow({
   );
 }
 
+/**
+ * Delete, behind a confirm step that says what goes.
+ *
+ * Two clicks, and the second one is labelled with the thing it destroys rather
+ * than with "OK", because the recordings under this session are the originals
+ * — there is no second copy anywhere, and no undo. The confirmation lists what
+ * will be deleted instead of asking an abstract question, which is the only
+ * way the number of gigabytes gets in front of the person clicking.
+ */
+function DeleteSession({
+  session,
+  bytes,
+  trackCount,
+  busy,
+  onDelete,
+}: {
+  session: Session;
+  bytes: number;
+  trackCount: number;
+  busy: boolean;
+  onDelete: (sessionId: string) => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const live = session.state === 'recording' || session.state === 'countdown';
+
+  if (!confirming) {
+    return (
+      <button
+        className="text-xs text-ink-400 transition-colors hover:text-rec disabled:cursor-not-allowed disabled:opacity-60"
+        onClick={() => setConfirming(true)}
+        disabled={busy || live}
+        title={live ? 'Stop the recording before deleting this session' : undefined}
+      >
+        Delete session
+      </button>
+    );
+  }
+
+  return (
+    <div className="w-full space-y-3 rounded-lg border border-rec/40 bg-rec/5 p-3">
+      <div>
+        <p className="text-sm font-semibold text-white">Delete this session for good?</p>
+        <p className="pt-1 text-xs text-ink-300">
+          This deletes {trackCount} recording{trackCount === 1 ? '' : 's'} ({formatBytes(bytes)})
+          from R2 and every record of the session. These are the original files — nothing else has
+          a copy of them, and this cannot be undone.
+        </p>
+        <p className="pt-1 text-[11px] text-ink-500">
+          Your backdrops are not touched. Anything already rendered into{' '}
+          <code>renders/{session.id}/</code> on your own machine stays where it is.
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="danger" disabled={busy} onClick={() => onDelete(session.id)}>
+          {busy ? 'Deleting…' : 'Yes, delete the recordings'}
+        </Button>
+        <Button variant="ghost" disabled={busy} onClick={() => setConfirming(false)}>
+          Keep it
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function SessionCard({
   loaded,
   onDownload,
+  onDelete,
   busyTrackId,
+  deleting,
 }: {
   loaded: LoadedSession;
   onDownload: (sessionId: string, track: RecordingTrack) => void;
+  onDelete: (sessionId: string) => void;
   busyTrackId: string | null;
+  deleting: boolean;
 }) {
   const { session, timeline, tracks } = loaded;
   const bytes = tracks.reduce((total, track) => total + track.bytesUploaded, 0);
@@ -255,6 +323,16 @@ function SessionCard({
           ? `Look: ${describeSettings(session.renderSettings)}`
           : 'No render settings saved yet — the render uses its defaults.'}
       </p>
+
+      <div className="flex justify-end border-t border-ink-800 pt-3">
+        <DeleteSession
+          session={session}
+          bytes={bytes}
+          trackCount={tracks.length}
+          busy={deleting}
+          onDelete={onDelete}
+        />
+      </div>
     </Panel>
   );
 }
@@ -265,6 +343,8 @@ export function SessionsClient() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyTrackId, setBusyTrackId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deleted, setDeleted] = useState<string | null>(null);
 
   const load = useCallback(async (uid: string) => {
     setLoading(true);
@@ -333,6 +413,45 @@ export function SessionsClient() {
     }
   }, []);
 
+  /**
+   * Delete one session, everywhere it exists.
+   *
+   * The card is dropped from the list on success rather than the whole page
+   * being reloaded: a reload would re-run one tracks query per session, and
+   * the one thing we know for certain after this call is that this session is
+   * gone. A failure leaves the card alone and says why, because a card that
+   * vanished on a failed delete would be a lie about what happened.
+   */
+  const remove = useCallback(async (sessionId: string) => {
+    setDeletingId(sessionId);
+    setError(null);
+    try {
+      const response = await authedFetch('/api/sessions/delete', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        error?: string;
+        objectsDeleted?: number;
+        bytesDeleted?: number;
+      };
+      if (!response.ok) {
+        throw new Error(payload.error ?? `Could not delete that session (${response.status})`);
+      }
+      setSessions((current) => current.filter((entry) => entry.session.id !== sessionId));
+      setDeleted(
+        `Deleted ${payload.objectsDeleted ?? 0} recording(s), ` +
+          `${formatBytes(payload.bytesDeleted ?? 0)}. ` +
+          `Anything under renders/${sessionId}/ on this machine is untouched.`,
+      );
+    } catch (cause) {
+      console.error('[sessions] delete failed', cause);
+      setError(cause instanceof Error ? cause.message : 'Could not delete that session.');
+    } finally {
+      setDeletingId(null);
+    }
+  }, []);
+
   if (auth.status === 'loading') {
     return <Spinner label="Checking your sign-in…" />;
   }
@@ -373,6 +492,15 @@ export function SessionsClient() {
         </Notice>
       ) : null}
 
+      {deleted ? (
+        <Notice tone="info" title="Session deleted">
+          <p>{deleted}</p>
+          <Button variant="secondary" className="mt-2" onClick={() => setDeleted(null)}>
+            Dismiss
+          </Button>
+        </Notice>
+      ) : null}
+
       {loading ? <Spinner label="Loading sessions…" /> : null}
 
       {!loading && sessions.length === 0 && !error ? (
@@ -389,7 +517,9 @@ export function SessionsClient() {
           key={loaded.session.id}
           loaded={loaded}
           onDownload={(sessionId, track) => void download(sessionId, track)}
+          onDelete={(sessionId) => void remove(sessionId)}
           busyTrackId={busyTrackId}
+          deleting={deletingId === loaded.session.id}
         />
       ))}
     </div>

@@ -32,8 +32,10 @@ src/lib/render/     plan, layout, settings, commands, audio, labels, clipping
 src/lib/preview/    frames.ts (one still frame per recording, for the preview)
 src/lib/firebase/   client, admin, schema, sessions-admin, tracks-admin,
                     backdrops-admin
-src/lib/sessions/   segments.ts (groups tracks into a session timeline)
+src/lib/sessions/   segments.ts (groups tracks into a session timeline),
+                    cleanup.ts (PURE: which keys a session owns), cleanup-admin.ts
 scripts/render.ts   the render CLI
+scripts/cleanup-sessions.ts  the delete CLI
 scripts/lib/        ffmpeg-path, ffmpeg, ffprobe, label-png, duration, env
 assets/fonts/       Inter SemiBold (SIL OFL) — bundled, see Labels below
 public/backdrops/   dusk.jpg — the preset backdrop. In public/ because the
@@ -142,6 +144,26 @@ is in it (`src/lib/render/clipping.ts`), and says which number to believe when
 they disagree. The meter's session peak is the **second-highest** frame, so one
 glitch frame cannot define a session.
 
+**Deleting a session names what survives, not what goes.** `npm run
+cleanup:sessions -- --keep <id>` deletes every *other* session the host owns,
+because that is what a cleanup is and because it fails safe: a typo in `--keep`
+cannot match a session and stops the run before anything is listed. The host is
+taken from the kept session rather than typed, since nobody has memorised a uid
+and a wrong one would scope the run to somebody else's sessions. Per session it
+removes the objects under `sessions/<id>/`, any unfinished multipart upload
+under that prefix (invisible to a normal listing, and still billed), the
+session document with its whole `tracks` subcollection, and `renders/<id>/` on
+this machine. `backdrops/` is host-owned and reused across sessions, so nothing
+here can reach it: `isSessionObjectKey` is checked once when the plan is built
+and again immediately before each delete call, and `src/lib/sessions/cleanup.ts`
+is pure so both checks are tested offline. Order is storage, then the documents
+that point at storage — R2 and Firestore share no commit, so the only
+guarantee available is that every halfway state is fixed by running it again.
+Deleting the documents first would leave objects nothing names. A session that
+is still recording is refused without `--force`. `/sessions` has the same thing
+for one session behind a two-click confirm; the server has no `renders/`, and
+the reply says so rather than implying it tidied your disk.
+
 ## Render pipeline
 
 `npm run render -- <sessionId> [flags]`
@@ -202,10 +224,11 @@ which only matters for `--labels-engine drawtext`.
 
 ```
 npm run dev          npm run build         npm run lint      npm run typecheck
-npm test             # 667 offline assertions, no network, no ffmpeg
+npm test             # 705 offline assertions, no network, no ffmpeg
 npm run test:all     # adds test:render:ffmpeg (83, real encodes + pixel probes)
 npm run check:r2     # exercises real multipart upload incl. a must-fail case
 npm run render -- <sessionId> --hw   # reads the session's saved settings
+npm run cleanup:sessions -- --keep <sessionId> --dry-run   # always dry-run first
 ```
 
 Run `npm test`, `npm run lint` and `npm run build` before committing. The
