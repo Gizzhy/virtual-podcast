@@ -1,6 +1,6 @@
 #!/usr/bin/env tsx
 /**
- * Phase 5: turn a recorded session into editable tracks and one finished grid.
+ * Phase 5/6b: turn a recorded session into editable tracks and one finished grid.
  *
  * What comes out, in `renders/<sessionId>/` unless you say otherwise:
  *
@@ -51,17 +51,33 @@
  *   --sample-at <time>     where the sample starts. Default a third in.
  *   --background <p|#hex>  image or colour behind the grid; tiles get padding
  *                          and rounded corners.
+ *   --no-background        nothing behind the tiles, whatever the session says.
  *   --cell-padding <px>    gap around each tile (default 24).
  *   --corner-radius <px>   tile corner radius (default 24).
+ *   --compose <kind>       grid (default), speaker (one large, a column of
+ *                          small) or spotlight (one large, a strip beneath).
+ *   --focus <name|uid>     who gets the large tile in those two.
  *   --layout fill|fit      crop tiles to fill their cell (default), or
  *                          letterbox them whole against the background.
+ *                          Framing, not arrangement -- see --compose.
  *   --max-gain <db>        ceiling on the lift the enhancer may apply (20).
  *   --speech-gate <db>     what counts as speech, in dBFS (-40).
  *   --labels               draw each person's name on their tile.
+ *   --no-labels            no names, whatever the session says.
  *   --labels-engine <e>    image (default, works anywhere) or drawtext.
  *   --label-font <path>    a font for the labels; defaults to the bundled one.
  *   --ffmpeg <path>        which ffmpeg to run. Also FFMPEG_PATH. Defaults to
  *                          Homebrew's if it is there, else whatever is on PATH.
+ *   --ignore-settings      render from flags and defaults alone, ignoring what
+ *                          the settings page saved on this session.
+ *
+ * Where the settings come from
+ * ---------------------------
+ * Layout, backdrop, labels and enhance are chosen on /sessions/<id>/settings
+ * and stored on the session, so a re-render repeats them without anybody
+ * having to remember what last time's command said. A flag typed here still
+ * wins -- defaults, then the session, then your flags -- and the run prints
+ * which of the three each value came from.
  *
  * Per-person tracks keep each person's own recorded resolution -- 720p stays
  * 720p. --height and --fps shape final.mp4, which has to fit everybody into
@@ -103,7 +119,7 @@ import {
 } from '../src/lib/render/clipping';
 import type { RecordingTrack } from '../src/types';
 import { r2Bucket, r2Client } from '../src/lib/r2';
-import { loadSession } from '../src/lib/firebase/sessions-admin';
+import { loadSessionWithSettings } from '../src/lib/firebase/sessions-admin';
 import { listSessionTracks } from '../src/lib/firebase/tracks-admin';
 import { buildSessionTimeline } from '../src/lib/sessions/segments';
 import {
@@ -125,13 +141,16 @@ import {
   DEFAULT_TILE_FIT,
   enhancePassArgs,
   gridArgs,
-  isHexColour,
   mixMeasureArgs,
   nativeCanvas,
   participantArgs,
   remuxArgs,
   roundedMaskArgs,
   HARDWARE_ENCODER,
+  COMPOSITIONS,
+  DEFAULT_COMPOSITION,
+  isComposition,
+  type Composition,
   type FrameStyle,
   type GridOptions,
   type GridTile,
@@ -140,6 +159,17 @@ import {
   type ParticipantOutputs,
   type RenderGeometry,
 } from '../src/lib/render/commands';
+import {
+  describeSettings,
+  findPreset,
+  frameGeometry,
+  focusIndexFor,
+  isBackdropColour,
+  presetPath,
+  DEFAULT_RENDER_SETTINGS,
+  type Backdrop,
+  type RenderSettings,
+} from '../src/lib/render/settings';
 import {
   decideGain,
   enhanceStages,
@@ -167,6 +197,15 @@ const RESET = '\u001b[0m';
 
 interface Options {
   readonly sessionId: string;
+  /**
+   * Which flags were actually typed.
+   *
+   * Needed because a default and an explicitly chosen value are now different
+   * things: `--layout fill` must beat a session that says `fit`, while the
+   * fill that nobody asked for must not. Comparing against the default value
+   * cannot tell them apart -- somebody typing the default would be ignored.
+   */
+  readonly provided: ReadonlySet<string>;
   readonly outDir: string;
   readonly nudges: readonly string[];
   readonly fps: number;
@@ -178,6 +217,9 @@ interface Options {
   readonly lufs: number;
   readonly maxGain: number;
   readonly layout: TileFit;
+  readonly composition: Composition;
+  readonly focus: string | null;
+  readonly ignoreSettings: boolean;
   readonly speechGate: number;
   readonly rnnoiseModel: string | null;
   readonly sampleMs: number | null;
@@ -198,6 +240,7 @@ interface Options {
 }
 
 function parseArgs(argv: readonly string[]): Options {
+  const provided = new Set<string>();
   let sessionId: string | null = null;
   let outDir: string | null = null;
   const nudges: string[] = [];
@@ -210,6 +253,9 @@ function parseArgs(argv: readonly string[]): Options {
   let lufs = DEFAULT_LOUDNESS.i;
   let maxGain: number = SPEECH_GATE.maxGainDb;
   let layout: TileFit = DEFAULT_TILE_FIT;
+  let composition: Composition = DEFAULT_COMPOSITION;
+  let focus: string | null = null;
+  let ignoreSettings = false;
   let speechGate: number = SPEECH_GATE.thresholdDb;
   let rnnoiseModel: string | null = null;
   let sampleMs: number | null = null;
@@ -237,6 +283,7 @@ function parseArgs(argv: readonly string[]): Options {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === undefined) continue;
+    if (arg.startsWith('--')) provided.add(arg.slice(2));
     switch (arg) {
       case '--out':
         outDir = next(index, arg);
@@ -294,6 +341,28 @@ function parseArgs(argv: readonly string[]): Options {
         background = next(index, arg);
         index += 1;
         break;
+      case '--no-background':
+        background = null;
+        break;
+      case '--no-labels':
+        labels = false;
+        break;
+      case '--ignore-settings':
+        ignoreSettings = true;
+        break;
+      case '--focus':
+        focus = next(index, arg);
+        index += 1;
+        break;
+      case '--compose': {
+        const value = next(index, arg);
+        if (!isComposition(value)) {
+          throw new Error(`--compose must be one of: ${COMPOSITIONS.join(', ')}. Got "${value}".`);
+        }
+        composition = value;
+        index += 1;
+        break;
+      }
       case '--cell-padding':
         cellPadding = Number(next(index, arg));
         index += 1;
@@ -309,6 +378,7 @@ function parseArgs(argv: readonly string[]): Options {
         }
         labelEngine = value;
         labels = true;
+        provided.add('labels');
         index += 1;
         break;
       }
@@ -349,6 +419,7 @@ function parseArgs(argv: readonly string[]): Options {
       case '--label-font':
         labelFont = next(index, arg);
         labels = true;
+        provided.add('labels');
         index += 1;
         break;
       case '--tracks-only':
@@ -399,6 +470,14 @@ function parseArgs(argv: readonly string[]): Options {
   if (!Number.isFinite(cornerRadius) || cornerRadius < 0) {
     throw new Error('--corner-radius must be zero or more');
   }
+  if (provided.has('background') && provided.has('no-background')) {
+    throw new Error('--background and --no-background contradict each other; pass one of them');
+  }
+  if (provided.has('labels') && provided.has('no-labels')) {
+    throw new Error('--labels and --no-labels contradict each other; pass one of them');
+  }
+  if (provided.has('no-background')) provided.add('background');
+  if (provided.has('no-labels')) provided.add('labels');
   if (sampleAtMs !== null && sampleMs === null) {
     throw new Error('--sample-at needs --sample, which says how long the sample should be');
   }
@@ -414,6 +493,7 @@ function parseArgs(argv: readonly string[]): Options {
 
   return {
     sessionId,
+    provided,
     outDir: outDir ?? path.join('renders', sessionId),
     nudges,
     fps: Math.round(fps),
@@ -426,6 +506,9 @@ function parseArgs(argv: readonly string[]): Options {
     lufs,
     maxGain,
     layout,
+    composition,
+    focus,
+    ignoreSettings,
     speechGate,
     rnnoiseModel,
     sampleMs,
@@ -1127,6 +1210,7 @@ function buildReport(
   enhancement: ReadonlyMap<string, EnhanceResult> = new Map(),
   sources: ReadonlyMap<string, { readonly r2Key: string; readonly sha256: string }> = new Map(),
   clipping: ReadonlyMap<string, ClipSummary> = new Map(),
+  settings: RenderSettings | null = null,
 ): string {
   const lines: string[] = [];
   lines.push(`Session ${plan.sessionId}`);
@@ -1138,6 +1222,21 @@ function buildReport(
       : `Length: ${formatMs(plan.durationMs)}`,
   );
   lines.push(`Participants: ${plan.participants.length}`);
+  // What the grid was built from, written down because "which settings made
+  // this file" is the first question when comparing two renders of the same
+  // session, and a shell history does not answer it once the settings live on
+  // the session rather than in the command.
+  if (settings) {
+    lines.push(`Look: ${describeSettings(settings)}`);
+    if (settings.composition !== 'grid') {
+      const focused = settings.focusParticipantUid
+        ? plan.participants.find(
+            (participant) => participant.participantUid === settings.focusParticipantUid,
+          )
+        : plan.participants[0];
+      lines.push(`Large tile: ${focused?.displayName ?? 'the first person'}`);
+    }
+  }
   lines.push('');
 
   for (const participant of plan.participants) {
@@ -1276,6 +1375,160 @@ async function purgeSession(sessionId: string, assumeYes: boolean): Promise<void
   console.log(`${GREEN}Purged ${keys.length} object(s) from R2.${RESET}`);
 }
 
+/**
+ * Settle what this render should look like.
+ *
+ * Three sources, in order of increasing authority: this script's defaults,
+ * what the settings page saved on the session, and the flags actually typed on
+ * this command line. The third beats the second on purpose — the page is where
+ * the decision is made and remembered, the command line is where it is
+ * questioned, and a flag that could not override a saved setting would make
+ * A/B-ing anything impossible.
+ */
+function effectiveSettings(
+  options: Options,
+  stored: RenderSettings | null,
+): { settings: RenderSettings; sources: Map<keyof RenderSettings, 'default' | 'session' | 'flag'> } {
+  const base = stored ?? DEFAULT_RENDER_SETTINGS;
+  const origin = stored ? 'session' : 'default';
+  const sources = new Map<keyof RenderSettings, 'default' | 'session' | 'flag'>();
+
+  const pick = <K extends keyof RenderSettings>(
+    key: K,
+    flag: string,
+    fromFlag: RenderSettings[K],
+  ): RenderSettings[K] => {
+    if (options.provided.has(flag)) {
+      sources.set(key, 'flag');
+      return fromFlag;
+    }
+    sources.set(key, origin);
+    return base[key];
+  };
+
+  const backdropFromFlag: Backdrop =
+    options.background === null
+      ? { kind: 'none' }
+      : isBackdropColour(options.background)
+        ? { kind: 'colour', colour: options.background.toLowerCase() }
+        // A path on the command line is used as given: not a preset, not an
+        // uploaded asset, and deliberately not something the settings page can
+        // ever produce, since it only exists on this machine.
+        : { kind: 'file', path: options.background };
+
+  const settings: RenderSettings = {
+    composition: pick('composition', 'compose', options.composition),
+    fit: pick('fit', 'layout', options.layout),
+    labels: pick('labels', 'labels', options.labels),
+    enhance: pick('enhance', 'enhance', options.enhance),
+    cellPadding: pick('cellPadding', 'cell-padding', options.cellPadding),
+    cornerRadius: pick('cornerRadius', 'corner-radius', options.cornerRadius),
+    backdrop: pick('backdrop', 'background', backdropFromFlag),
+    // --focus names a person, who has to be matched against this session's
+    // participants; that happens once the timeline is built.
+    focusParticipantUid: base.focusParticipantUid,
+  };
+  sources.set('focusParticipantUid', origin);
+
+  return { settings, sources };
+}
+
+/**
+ * Turn a chosen backdrop into something ffmpeg can be handed.
+ *
+ * Returns a #rrggbb colour, a path on this machine, or null for no backdrop at
+ * all. An uploaded image lives only in R2, so it is downloaded next to the
+ * render's other working files — once per run, not once per tile.
+ */
+async function resolveBackdrop(
+  backdrop: Backdrop,
+  outDir: string,
+): Promise<{ value: string | null; description: string }> {
+  switch (backdrop.kind) {
+    case 'none':
+      return { value: null, description: 'none' };
+
+    case 'colour':
+      return { value: backdrop.colour, description: backdrop.colour };
+
+    case 'file': {
+      try {
+        await stat(backdrop.path);
+      } catch {
+        throw new Error(
+          `--background "${backdrop.path}" is neither a readable file nor a #rrggbb colour.`,
+        );
+      }
+      return { value: backdrop.path, description: backdrop.path };
+    }
+
+    case 'preset': {
+      const preset = findPreset(backdrop.id);
+      if (!preset) {
+        console.log(
+          `${YELLOW}This session asks for backdrop preset "${backdrop.id}", which this build ` +
+            `does not have. Rendering without a backdrop.${RESET}`,
+        );
+        return { value: null, description: `missing preset ${backdrop.id}` };
+      }
+      const file = path.resolve(presetPath(preset));
+      try {
+        await stat(file);
+      } catch {
+        throw new Error(
+          `Backdrop preset "${preset.id}" should be at ${presetPath(preset)} and is not there.`,
+        );
+      }
+      return { value: file, description: `preset ${preset.id}` };
+    }
+
+    case 'image': {
+      const extension = path.extname(backdrop.r2Key) || '.jpg';
+      const file = path.join(outDir, `backdrop-${backdrop.backdropId}${extension}`);
+      try {
+        await downloadObject(backdrop.r2Key, file);
+      } catch (cause) {
+        throw new Error(
+          `This session's backdrop (${backdrop.r2Key}) could not be read from R2: ` +
+            `${cause instanceof Error ? cause.message : String(cause)}\n` +
+            'It may have been deleted from your backdrop library. Choose another on the ' +
+            'settings page, or render with --no-background.',
+        );
+      }
+      return { value: file, description: backdrop.r2Key };
+    }
+  }
+}
+
+/**
+ * Match a --focus value against the people in this session.
+ *
+ * Accepts a uid, a slug or a display name, because at a terminal you have the
+ * report in front of you and not a uid. Resolving to a uid here, rather than
+ * carrying the name forward, is what keeps the rest of the pipeline free of
+ * display names -- two people called the same thing would otherwise focus
+ * whichever one happened to be first.
+ */
+function resolveFocus(
+  value: string,
+  participants: readonly { readonly participantUid: string; readonly slug: string; readonly displayName: string }[],
+): string {
+  const byUid = participants.find((person) => person.participantUid === value);
+  if (byUid) return byUid.participantUid;
+
+  const wanted = slugify(value);
+  const matches = participants.filter((person) => person.slug === wanted);
+  if (matches.length === 1 && matches[0]) return matches[0].participantUid;
+  if (matches.length > 1) {
+    throw new Error(
+      `--focus "${value}" matches ${matches.length} people in this session. ` +
+        `Use a uid instead: ${matches.map((person) => person.participantUid).join(', ')}`,
+    );
+  }
+  const names = participants.map((person) => person.slug).sort().join(', ');
+  throw new Error(`--focus "${value}" names nobody in this session. Names are: ${names}`);
+}
+
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2));
 
@@ -1317,19 +1570,43 @@ async function main(): Promise<void> {
     }
   }
 
+  console.log(`${BOLD}Session ${options.sessionId}${RESET}`);
+
+  // The session is read before anything optional is resolved, because what is
+  // optional now depends on it: whether labels get drawn, and which audio
+  // chain to prove works, are the session's decisions unless a flag overrode
+  // them.
+  const { session, settingsProblems } = await loadSessionWithSettings(options.sessionId);
+  const stored = options.ignoreSettings ? null : session.renderSettings;
+  if (options.ignoreSettings && session.renderSettings) {
+    console.log(`${YELLOW}--ignore-settings${RESET} ${DIM}this session's saved settings are being skipped${RESET}`);
+  }
+  for (const problem of settingsProblems) {
+    console.log(`${YELLOW}saved settings:${RESET} ${problem}`);
+  }
+  const { settings, sources: settingSources } = effectiveSettings(options, stored);
+  const fromFlags = [...settingSources.entries()]
+    .filter(([, source]) => source === 'flag')
+    .map(([key]) => String(key));
+  console.log(
+    `${DIM}settings: ${describeSettings(settings)}${RESET}\n` +
+      `${DIM}          ${stored ? 'from this session' : 'built-in defaults'}` +
+      `${fromFlags.length > 0 ? `, overridden by flags for ${fromFlags.join(', ')}` : ''}${RESET}`,
+  );
+
   // Everything optional is settled before the first byte is downloaded. A
   // missing font or an unreadable model should cost a second, not a render.
   const { denoiser, note: denoiseNote } = await resolveDenoiser(
-    options.enhance,
+    settings.enhance,
     options.rnnoiseModel,
   );
-  if (options.enhance !== 'off') {
+  if (settings.enhance !== 'off') {
     console.log(
-      `${GREEN}--enhance ${options.enhance}${RESET} ${DIM}${denoiseNote}, ` +
+      `${GREEN}--enhance ${settings.enhance}${RESET} ${DIM}${denoiseNote}, ` +
         `loudness ${options.lufs} LUFS${RESET}`,
     );
   }
-  const labelSetup = options.labels
+  const labelSetup = settings.labels
     ? await resolveLabels(options.labelEngine, options.labelFont)
     : null;
   if (labelSetup) {
@@ -1350,9 +1627,6 @@ async function main(): Promise<void> {
     hardware,
   };
 
-  console.log(`${BOLD}Session ${options.sessionId}${RESET}`);
-
-  const session = await loadSession(options.sessionId);
   const tracks = await listSessionTracks(options.sessionId);
   if (tracks.length === 0) throw new Error('That session has no track documents.');
 
@@ -1361,6 +1635,23 @@ async function main(): Promise<void> {
     `${DIM}${timeline.participants.length} participant(s), ${tracks.length} segment(s), ` +
       `${formatMs(timeline.durationMs)} long${RESET}`,
   );
+
+  // Who gets the large tile. A flag names a person and has to be matched; a
+  // saved setting already holds a uid and needs no lookup.
+  const slugsInOrder = uniqueSlugs(timeline.participants.map((p) => slugify(p.displayName)));
+  let focusUid = settings.focusParticipantUid;
+  if (options.focus !== null) {
+    focusUid = resolveFocus(
+      options.focus,
+      timeline.participants.map((participant, index) => ({
+        participantUid: participant.participantUid,
+        slug: slugsInOrder[index] ?? slugify(participant.displayName),
+        displayName: participant.displayName,
+      })),
+    );
+    console.log(`${YELLOW}--focus${RESET} ${DIM}the large tile goes to ${focusUid}${RESET}`);
+  }
+  const composed: RenderSettings = { ...settings, focusParticipantUid: focusUid };
 
   const nudges = resolveNudges(
     options.nudges,
@@ -1377,7 +1668,20 @@ async function main(): Promise<void> {
     // No downloads, so segment lengths come from the recorded timestamps
     // rather than the files. Good enough to check placement and names.
     const plan = buildRenderPlan(timeline, new Map(), { nudges });
-    console.log(`\n${buildReport(plan, timeline.originServer, ['(dry run: nothing written)'], new Map())}`);
+    console.log(
+      `\n${buildReport(
+        plan,
+        timeline.originServer,
+        ['(dry run: nothing written)'],
+        new Map(),
+        new Map(),
+        null,
+        new Map(),
+        new Map(),
+        new Map(),
+        composed,
+      )}`,
+    );
 
     // A segment that was interrupted never recorded its own end, so its length
     // is unknown until the file is measured. A dry run measures nothing, so it
@@ -1531,7 +1835,7 @@ async function main(): Promise<void> {
   // Enhanced audio, written beside the raw wavs and never over them.
   const enhancedWavs: string[] = [];
   const enhancement = new Map<string, EnhanceResult>();
-  if (options.enhance !== 'off') {
+  if (composed.enhance !== 'off') {
     for (const participant of renderable) {
       const raw = path.join(options.outDir, 'tracks', `${participant.slug}.wav`);
       const enhanced = path.join(options.outDir, 'tracks', `${participant.slug}.enhanced.wav`);
@@ -1539,7 +1843,7 @@ async function main(): Promise<void> {
       const result = await enhanceTrack(
         raw,
         enhanced,
-        options.enhance,
+        composed.enhance,
         denoiser,
         options.lufs,
         plan.durationMs / 1000,
@@ -1557,29 +1861,47 @@ async function main(): Promise<void> {
   if (!options.tracksOnly) {
     console.log(`${BOLD}rendering the grid${RESET} ${DIM}(${rendered.length} tile(s))${RESET}`);
 
+    // Which tile gets the large cell, as an index into the tiles actually
+    // being rendered -- somebody with no usable segment has no tile, so this
+    // cannot be read off the session's participant list.
+    const focusIndex = focusIndexFor(
+      composed,
+      renderable.map((participant) => participant.participantUid),
+    );
+    if (composed.composition !== 'grid') {
+      const focused = renderable[focusIndex];
+      console.log(
+        `${DIM}  ${composed.composition} layout, large tile: ` +
+          `${focused?.displayName ?? 'the first person'}${RESET}`,
+      );
+      if (composed.focusParticipantUid !== null && focused?.participantUid !== composed.focusParticipantUid) {
+        console.log(
+          `${YELLOW}  the focused participant has no usable track in this session; ` +
+            `${focused?.displayName ?? 'the first person'} gets the large tile instead${RESET}`,
+        );
+      }
+    }
+
     // Background and rounded corners, when asked for.
+    const backdrop = await resolveBackdrop(composed.backdrop, options.outDir);
     let style: FrameStyle | undefined;
     let maskPaths: string[] | undefined;
-    if (options.background !== null) {
-      if (!isHexColour(options.background)) {
-        try {
-          await stat(options.background);
-        } catch {
-          throw new Error(
-            `--background "${options.background}" is neither a readable file nor a #rrggbb colour.`,
-          );
-        }
-      }
+    if (backdrop.value !== null) {
+      console.log(`${DIM}  backdrop: ${backdrop.description}${RESET}`);
+      const look = frameGeometry(composed);
       style = {
-        background: options.background,
-        cellPadding: Math.round(options.cellPadding),
-        cornerRadius: Math.round(options.cornerRadius),
+        background: backdrop.value,
+        cellPadding: Math.round(look.padding),
+        cornerRadius: Math.round(look.radius),
       };
-      // A mask per tile, drawn once per distinct size. Under `fill` every
-      // tile is its cell and there is only ever one; under `fit` a tile is
-      // only as big as its own picture, so two people recording at different
-      // resolutions need different masks.
-      const rects = tileRects(rendered, geometry, style.cellPadding, options.layout);
+      // A mask per tile, drawn once per distinct size. Under `fill` in a grid
+      // every tile is its cell and there is only ever one; under `fit`, or in
+      // an arrangement with a large tile, the rectangles genuinely differ and
+      // each needs its own.
+      const rects = tileRects(rendered, geometry, style.cellPadding, composed.fit, {
+        composition: composed.composition,
+        focusIndex,
+      });
       const drawn = new Map<string, string>();
       maskPaths = [];
       for (const rect of rects) {
@@ -1625,7 +1947,9 @@ async function main(): Promise<void> {
         style,
         maskPaths,
         labels,
-        fit: options.layout,
+        fit: composed.fit,
+        composition: composed.composition,
+        focusIndex,
         audioFiles: enhancedWavs.length > 0 ? enhancedWavs : undefined,
         mixStages,
       }),
@@ -1659,7 +1983,8 @@ async function main(): Promise<void> {
   }
 
   const report = buildReport(
-    plan, timeline.originServer, written, sizes, canvases, sample, enhancement, sources, clipping);
+    plan, timeline.originServer, written, sizes, canvases, sample, enhancement, sources, clipping,
+    composed);
   await writeFile(reportPath, `${report}\n`, 'utf8');
   console.log(`\n${report}`);
   console.log(`\n${GREEN}Done.${RESET} Report written to ${reportPath}`);

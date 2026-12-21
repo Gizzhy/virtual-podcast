@@ -2,6 +2,7 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb, ForbiddenError, NotFoundError } from './admin';
 import { CAPTURE } from '@/lib/capture-config';
 import { generateSessionId } from '@/lib/ids';
+import { parseRenderSettings, type RenderSettings } from '@/lib/render/settings';
 import type { Session, SessionState } from '@/types';
 
 const ROOMS = 'rooms';
@@ -66,13 +67,41 @@ function asSession(id: string, data: Record<string, unknown>): Session {
     createdAtServer: typeof data.createdAtServer === 'number' ? data.createdAtServer : 0,
     startedAtServer: typeof data.startedAtServer === 'number' ? data.startedAtServer : null,
     stoppedAtServer: typeof data.stoppedAtServer === 'number' ? data.stoppedAtServer : null,
+    renderSettings:
+      data.renderSettings === undefined || data.renderSettings === null
+        ? null
+        : parseRenderSettings(data.renderSettings).settings,
+  };
+}
+
+export interface LoadedSession {
+  readonly session: Session;
+  /**
+   * Anything in the stored render settings that could not be read.
+   *
+   * Carried out separately rather than thrown, because a settings document
+   * written by an older build must not be able to stop a render. The render
+   * script prints these and carries on with the defaults.
+   */
+  readonly settingsProblems: readonly string[];
+}
+
+export async function loadSessionWithSettings(sessionId: string): Promise<LoadedSession> {
+  const snapshot = await adminDb().collection(SESSIONS).doc(sessionId).get();
+  if (!snapshot.exists) throw new NotFoundError('That session does not exist');
+  const data = snapshot.data() ?? {};
+  const parsed =
+    data.renderSettings === undefined || data.renderSettings === null
+      ? null
+      : parseRenderSettings(data.renderSettings);
+  return {
+    session: asSession(sessionId, data),
+    settingsProblems: parsed?.problems ?? [],
   };
 }
 
 export async function loadSession(sessionId: string): Promise<Session> {
-  const snapshot = await adminDb().collection(SESSIONS).doc(sessionId).get();
-  if (!snapshot.exists) throw new NotFoundError('That session does not exist');
-  return asSession(sessionId, snapshot.data() ?? {});
+  return (await loadSessionWithSettings(sessionId)).session;
 }
 
 /**
@@ -118,6 +147,9 @@ export async function startSession(roomId: string, hostUid: string): Promise<Ses
     createdAtServer: now,
     startedAtServer,
     stoppedAtServer: null,
+    // Nothing chosen yet. The settings page fills this in afterwards; before
+    // then the render uses its own defaults.
+    renderSettings: null,
   };
 
   const db = adminDb();
@@ -180,4 +212,28 @@ export async function registerParticipant(
     .update({ participantUids: FieldValue.arrayUnion(uid) });
 
   return { ...session, participantUids: [...session.participantUids, uid] };
+}
+
+/**
+ * Save the render settings for one session.
+ *
+ * Host only, and server only — sessions carry the server-time stamps alignment
+ * depends on and are not client-writable. The caller has already validated the
+ * settings; this stores them and stamps when, so the settings page can say
+ * whether what you are looking at is what the last render used.
+ */
+export async function saveRenderSettings(
+  sessionId: string,
+  hostUid: string,
+  settings: RenderSettings,
+): Promise<Session> {
+  const session = await loadSession(sessionId);
+  if (session.hostUid !== hostUid) {
+    throw new ForbiddenError('Only the host can change how a session is rendered');
+  }
+  await adminDb()
+    .collection(SESSIONS)
+    .doc(sessionId)
+    .update({ renderSettings: settings, renderSettingsUpdatedAtServer: Date.now() });
+  return { ...session, renderSettings: settings };
 }

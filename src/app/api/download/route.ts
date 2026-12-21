@@ -33,12 +33,20 @@ export async function POST(request: Request) {
     const segment = String(track.segmentIndex + 1).padStart(2, '0');
     const filename = `${slugify(track.displayName)}-${segment}-${sessionId}.${track.extension}`;
 
+    // `inline` is for the settings page, which range-fetches the head of a
+    // recording to pull one still frame out of it for the layout preview. The
+    // same URL with an attachment disposition would be fine for a media
+    // element but reads as a download, and this one is never offered as one.
+    const inline = body.inline === true;
+
     const url = await getSignedUrl(
       r2Client(),
       new GetObjectCommand({
         Bucket: r2Bucket(),
         Key: track.r2Key,
-        ResponseContentDisposition: `attachment; filename="${filename}"`,
+        ...(inline
+          ? {}
+          : { ResponseContentDisposition: `attachment; filename="${filename}"` }),
       }),
       { expiresIn: PRESIGN_EXPIRY_SECONDS },
     );

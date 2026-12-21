@@ -80,6 +80,23 @@ import {
   type Piece,
   type RenderPlan,
 } from '../src/lib/render/plan';
+import {
+  compositionBoxes,
+  needsCompositing,
+  tileRects as layoutRects,
+  COMPOSITIONS,
+} from '../src/lib/render/layout';
+import {
+  describeSettings,
+  focusIndexFor,
+  isBackdropColour,
+  parseRenderSettings,
+  renderCommand,
+  renderCommandWithFlags,
+  DEFAULT_RENDER_SETTINGS,
+  PRESET_BACKDROPS,
+  type RenderSettings,
+} from '../src/lib/render/settings';
 import type { RecordingTrack, Session } from '../src/types';
 
 const GREEN = '\u001b[32m';
@@ -108,6 +125,13 @@ function throws(label: string, run: () => unknown, expected: RegExp): void {
     const message = cause instanceof Error ? cause.message : String(cause);
     check(label, expected.test(message), message);
   }
+}
+
+interface CellBoxLike {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
 }
 
 const ORIGIN = 1_000_000;
@@ -1354,6 +1378,249 @@ async function main(): Promise<void> {
     check('quiet: the loudest segment decides, so a fixed input is not flagged',
       only(fixed, 'alex').micPeakDb === -11 && !trackIsQuiet(only(fixed, 'alex').micPeakDb),
       String(only(fixed, 'alex').micPeakDb));
+  }
+
+  // ── Arrangements ────────────────────────────────────────────────────────
+  //
+  // Two of these put one person in a much larger cell than the others, which
+  // is the first time this project has had cells of different sizes. The
+  // properties worth holding are the ones whose failure is invisible in a
+  // still frame and obvious in a finished video: a tile off the edge of the
+  // canvas, two tiles on top of each other, or the large cell handed to
+  // somebody other than the person who was focused.
+  {
+    const frame = { width: 1920, height: 1080 };
+
+    const overlaps = (a: CellBoxLike, b: CellBoxLike): boolean =>
+      a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+
+    for (const composition of COMPOSITIONS) {
+      for (let count = 1; count <= 6; count += 1) {
+        for (const padding of [0, 24]) {
+          const boxes = compositionBoxes(composition, count, frame, padding);
+          check(
+            `layout: ${composition} gives ${count} tile(s) a cell each (padding ${padding})`,
+            boxes.length === count,
+            `${boxes.length}`,
+          );
+          check(
+            `layout: ${composition} keeps every cell inside the frame (${count}, padding ${padding})`,
+            boxes.every(
+              (box) =>
+                box.x >= 0 &&
+                box.y >= 0 &&
+                box.x + box.width <= frame.width &&
+                box.y + box.height <= frame.height,
+            ),
+            boxes.map((box) => `${box.width}x${box.height}+${box.x}+${box.y}`).join(' '),
+          );
+          check(
+            `layout: ${composition} never overlaps two cells (${count}, padding ${padding})`,
+            boxes.every((box, index) => boxes.slice(index + 1).every((other) => !overlaps(box, other))),
+          );
+          check(
+            `layout: ${composition} keeps every cell even, so chroma lands on whole samples (${count}, padding ${padding})`,
+            boxes.every(
+              (box) =>
+                box.x % 2 === 0 && box.y % 2 === 0 && box.width % 2 === 0 && box.height % 2 === 0,
+            ),
+          );
+        }
+      }
+    }
+
+    // The large cell is the point of these two, so it has to actually be
+    // larger -- and it has to follow the focused person, not the first one.
+    for (const composition of ['speaker', 'spotlight'] as const) {
+      for (let count = 2; count <= 6; count += 1) {
+        for (let focus = 0; focus < count; focus += 1) {
+          const boxes = compositionBoxes(composition, count, frame, 24, focus);
+          const area = (index: number): number => {
+            const box = boxes[index];
+            return box ? box.width * box.height : 0;
+          };
+          const biggest = boxes.reduce(
+            (best, box, index) => (box.width * box.height > area(best) ? index : best),
+            0,
+          );
+          check(
+            `layout: ${composition} gives tile ${focus} of ${count} the large cell`,
+            biggest === focus,
+            `biggest was ${biggest}`,
+          );
+        }
+      }
+    }
+
+    check('layout: only grid can be tiled by xstack',
+      !needsCompositing('grid') && needsCompositing('speaker') && needsCompositing('spotlight'));
+
+    // A focus index nobody can honour must not throw or silently drop a tile:
+    // it falls back to the first person, who definitely exists.
+    const strayFocus = compositionBoxes('speaker', 3, frame, 24, 9);
+    check('layout: a focus index out of range falls back to the first tile',
+      strayFocus.length === 3 &&
+        JSON.stringify(strayFocus) === JSON.stringify(compositionBoxes('speaker', 3, frame, 24, 0)));
+
+    // Fitting applies inside whatever cell the arrangement handed out, so a
+    // 16:9 track in the large speaker cell keeps its shape there too.
+    const three = [
+      { width: 1920, height: 1080 },
+      { width: 1280, height: 720 },
+      { width: 1280, height: 720 },
+    ];
+    const fitted = layoutRects(three, frame, 24, 'fit', { composition: 'speaker', focusIndex: 1 });
+    check('layout: fit keeps the track shape in the large cell too',
+      fitted[1] !== undefined && Math.abs(fitted[1].width / fitted[1].height - 16 / 9) < 0.02,
+      fitted[1] ? `${fitted[1].width}x${fitted[1].height}` : 'none');
+  }
+
+  // ── Grid assembly for the new arrangements ──────────────────────────────
+  {
+    const geometry: RenderGeometry = { width: 1920, height: 1080, fps: 30, sampleRate: 48_000 };
+    const tiles = [
+      { slug: 'alex', mp4: 'a.mp4', displayName: 'Alex', width: 1920, height: 1080 },
+      { slug: 'sam', mp4: 's.mp4', displayName: 'Sam', width: 1280, height: 720 },
+      { slug: 'kit', mp4: 'k.mp4', displayName: 'Kit', width: 1280, height: 720 },
+    ];
+
+    const speaker = gridArgs(tiles, 10_000, 'out.mp4', geometry, {
+      composition: 'speaker',
+      focusIndex: 1,
+    }).join(' ');
+    check('speaker: xstack cannot tile it, so it is composited',
+      !speaker.includes('xstack') && speaker.includes('overlay='));
+    check('speaker: with no backdrop of its own it composites onto the frame colour',
+      speaker.includes(`color=c=${hexToFfmpegColour(DEFAULT_FRAME_COLOUR)}`));
+    check('speaker: square corners need no mask, so none is demanded',
+      !speaker.includes('alphamerge'));
+
+    const boxes = compositionBoxes('speaker', 3, geometry, 0, 1);
+    check('speaker: the focused tile is overlaid at the large cell',
+      boxes[1] !== undefined && speaker.includes(`overlay=${boxes[1].x}:${boxes[1].y}`),
+      boxes[1] ? `${boxes[1].x},${boxes[1].y}` : 'none');
+
+    // Labels have to follow the arrangement. Drawing them at grid positions
+    // would put one person's name under another person's face, which is the
+    // exact class of mistake this project has already paid for once.
+    const labelled = gridArgs(tiles, 10_000, 'out.mp4', geometry, {
+      composition: 'spotlight',
+      focusIndex: 2,
+      labels: { engine: 'drawtext', fontFile: '/f.ttf', fontSize: 36 },
+    }).join(' ');
+    const spotlight = compositionBoxes('spotlight', 3, geometry, 0, 2);
+    check('spotlight: labels are placed from the same arrangement as the tiles',
+      spotlight[2] !== undefined && labelled.includes(`x=${spotlight[2].x + 22}`),
+      spotlight[2] ? `x=${spotlight[2].x + 22}` : 'none');
+
+    // A grid with no background still takes the cheap path -- the whole point
+    // of keeping xstack around.
+    check('grid: the default arrangement is untouched by any of this',
+      gridArgs(tiles, 10_000, 'out.mp4', geometry).join(' ').includes('xstack'));
+  }
+
+  // ── Render settings ─────────────────────────────────────────────────────
+  //
+  // These are read from a document somebody else wrote: an older build of the
+  // app, or a hand edit in the Firestore console. Parsing must never throw,
+  // because a render that dies over a field it cannot read is strictly worse
+  // than one that renders the default and says so.
+  {
+    check('settings: nothing saved means the defaults',
+      JSON.stringify(parseRenderSettings(null).settings) ===
+        JSON.stringify(DEFAULT_RENDER_SETTINGS));
+    check('settings: and no complaints about it',
+      parseRenderSettings(undefined).problems.length === 0);
+
+    const good = parseRenderSettings({
+      composition: 'speaker',
+      focusParticipantUid: 'uid-b',
+      fit: 'fit',
+      backdrop: { kind: 'colour', colour: '#1B2027' },
+      labels: true,
+      enhance: 'strong',
+      cellPadding: 32,
+      cornerRadius: 16,
+    });
+    check('settings: a complete document round-trips', good.problems.length === 0,
+      good.problems.join('; '));
+    check('settings: the arrangement is kept', good.settings.composition === 'speaker');
+    check('settings: a colour is normalised to lower case',
+      good.settings.backdrop.kind === 'colour' && good.settings.backdrop.colour === '#1b2027');
+
+    const bad = parseRenderSettings({
+      composition: 'hexagons',
+      fit: 'squash',
+      enhance: 'maximum',
+      labels: 'yes',
+      cellPadding: -5,
+      backdrop: { kind: 'colour', colour: 'rebeccapurple' },
+    });
+    check('settings: every unreadable field falls back on its own',
+      bad.settings.composition === 'grid' &&
+        bad.settings.fit === 'fill' &&
+        bad.settings.enhance === 'light' &&
+        bad.settings.labels === false &&
+        bad.settings.cellPadding === DEFAULT_RENDER_SETTINGS.cellPadding &&
+        bad.settings.backdrop.kind === 'none');
+    check('settings: and says so once per field, in words',
+      bad.problems.length === 6, `${bad.problems.length}: ${bad.problems.join(' | ')}`);
+    check('settings: a bad document never throws',
+      parseRenderSettings('not even an object').problems.length === 1);
+
+    const unknownPreset = parseRenderSettings({ backdrop: { kind: 'preset', id: 'aurora' } });
+    check('settings: a preset this build does not have is dropped, not fatal',
+      unknownPreset.settings.backdrop.kind === 'none' && unknownPreset.problems.length === 1);
+    const knownPreset = PRESET_BACKDROPS[0];
+    check('settings: a preset it does have survives',
+      knownPreset !== undefined &&
+        parseRenderSettings({ backdrop: { kind: 'preset', id: knownPreset.id } }).settings.backdrop
+          .kind === 'preset');
+
+    // A local path is a command-line thing and must never be storable: the
+    // render may happen on a different machine, where that path is nothing.
+    const localFile = parseRenderSettings({ backdrop: { kind: 'file', path: '/tmp/x.jpg' } });
+    check('settings: a local file path cannot be saved on a session',
+      localFile.settings.backdrop.kind === 'none' && localFile.problems.length === 1,
+      localFile.problems.join('; '));
+    check('settings: and the refusal says to upload it instead',
+      /upload the image/.test(localFile.problems[0] ?? ''));
+
+    const halfImage = parseRenderSettings({ backdrop: { kind: 'image', backdropId: 'abc' } });
+    check('settings: an uploaded backdrop with no object key is dropped',
+      halfImage.settings.backdrop.kind === 'none' && halfImage.problems.length === 1);
+
+    check('settings: #rrggbb is the only colour spelling accepted',
+      isBackdropColour('#101014') && !isBackdropColour('101014') && !isBackdropColour('#fff'));
+
+    // Focus is held as a uid, resolved against the people actually rendered.
+    const focused: RenderSettings = { ...DEFAULT_RENDER_SETTINGS, focusParticipantUid: 'uid-b' };
+    check('settings: focus resolves to that person\'s tile',
+      focusIndexFor(focused, ['uid-a', 'uid-b', 'uid-c']) === 1);
+    check('settings: focus on somebody with no usable track falls back to the first',
+      focusIndexFor(focused, ['uid-a', 'uid-c']) === 0);
+    check('settings: focusing nobody means the first person',
+      focusIndexFor(DEFAULT_RENDER_SETTINGS, ['uid-a', 'uid-b']) === 0);
+
+    check('settings: the copyable command names the session and nothing else',
+      renderCommand('abc123') === 'npm run render -- abc123 --hw');
+    const flags = renderCommandWithFlags('abc123', good.settings);
+    check('settings: the flag form ignores the saved settings it is reproducing',
+      flags.includes('--ignore-settings'));
+    check('settings: and spells every choice out',
+      flags.includes('--compose speaker') &&
+        flags.includes('--layout fit') &&
+        flags.includes('--enhance strong') &&
+        flags.includes('--labels') &&
+        flags.includes('--background #1b2027'),
+      flags);
+    check('settings: labels off is an explicit flag, not an omission',
+      renderCommandWithFlags('abc123', DEFAULT_RENDER_SETTINGS).includes('--no-labels'));
+    check('settings: no backdrop is explicit too, so a session cannot sneak one in',
+      renderCommandWithFlags('abc123', DEFAULT_RENDER_SETTINGS).includes('--no-background'));
+    check('settings: the one-line description names every choice',
+      describeSettings(good.settings) === 'speaker · fit · backdrop #1b2027 · labels · enhance strong',
+      describeSettings(good.settings));
   }
 
   console.log(

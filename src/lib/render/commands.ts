@@ -1,6 +1,36 @@
 import { gridLayout, xstackLayout, type ParticipantPlan } from './plan';
 import { escapeFilterValue } from './audio';
 import { labelPlacement, type LabelImage } from './labels';
+import {
+  even,
+  needsCompositing,
+  tileRects,
+  DEFAULT_COMPOSITION,
+  DEFAULT_TILE_FIT,
+  type Composition,
+  type TileFit,
+} from './layout';
+
+/**
+ * Where the tiles go is arithmetic, and it lives in ./layout so the settings
+ * page can draw the same arrangement without pulling ffmpeg in with it. These
+ * re-exports keep every existing caller working.
+ */
+export {
+  cellBoxes,
+  compositionBoxes,
+  even,
+  needsCompositing,
+  tileRects,
+  COMPOSITIONS,
+  DEFAULT_COMPOSITION,
+  DEFAULT_TILE_FIT,
+  isComposition,
+  isTileFit,
+  type CellBox,
+  type Composition,
+  type TileFit,
+} from './layout';
 
 /**
  * ffmpeg argument lists, built as data.
@@ -124,16 +154,6 @@ export function nativeCanvas(
 /** ffmpeg speaks seconds; everything upstream of it speaks milliseconds. */
 export function seconds(ms: number): string {
   return (ms / 1_000).toFixed(3);
-}
-
-/**
- * Even dimensions, which H.264's 4:2:0 chroma subsampling requires.
- *
- * An odd width here fails at encode time with "width not divisible by 2", long
- * after the download and remux have been paid for.
- */
-export function even(value: number): number {
-  return Math.max(2, Math.floor(value / 2) * 2);
 }
 
 export function remuxArgs(source: string, destination: string): string[] {
@@ -287,66 +307,12 @@ export interface GridTile {
 }
 
 /**
- * What to do when a person's picture is not the shape of their cell.
- *
- * Two 16:9 tracks cannot tile a 16:9 frame: side by side, each cell is 8:9,
- * which is taller than it is wide. Something has to give.
- *
- * `fill` crops to the cell, centred, so the frame is full of picture and the
- * sides of each shot are lost. `fit` keeps the whole shot and lets the
- * backdrop show above and below it.
- */
-export type TileFit = 'fill' | 'fit';
-
-export const DEFAULT_TILE_FIT: TileFit = 'fill';
-
-/**
  * The colour behind a letterboxed tile when there is no --background.
  *
  * Not black: black reads as a broken video rather than a deliberate frame,
  * and against a dark grey the picture still has an edge.
  */
 export const DEFAULT_FRAME_COLOUR = '#101014';
-
-/**
- * The rectangle each tile actually occupies.
- *
- * With `fill` that is the whole cell. With `fit` it is the largest rectangle
- * of the track's own shape that fits inside the cell, centred -- which is what
- * lets a background show around it instead of a black bar.
- *
- * A track whose size is unknown gets the whole cell and is letterboxed inside
- * it by ffmpeg instead; the result looks the same against a flat colour and
- * only differs against a background image.
- */
-export function tileRects(
-  tiles: readonly GridTile[],
-  geometry: { readonly width: number; readonly height: number },
-  padding: number,
-  fit: TileFit,
-): CellBox[] {
-  const boxes = cellBoxes(tiles.length, geometry, padding);
-  if (fit === 'fill') return boxes;
-
-  return boxes.map((box, index) => {
-    const tile = tiles[index];
-    if (!tile?.width || !tile.height) return box;
-    // Falling back to the cell is still right for a zero or missing size --
-    // a tile of unknown shape cannot be fitted -- but it is now unreachable
-    // from the render script, which always knows.
-    const scale = Math.min(box.width / tile.width, box.height / tile.height);
-    const width = even(tile.width * scale);
-    const height = even(tile.height * scale);
-    return {
-      // Even offsets as well as even sizes: an overlay on an odd coordinate
-      // lands on half a chroma sample and softens the whole tile.
-      x: box.x + even((box.width - width) / 2),
-      y: box.y + even((box.height - height) / 2),
-      width,
-      height,
-    };
-  });
-}
 
 /** Scale a source into a box, either cropping to fill it or padding to fit. */
 export function tileScaleFilter(
@@ -381,6 +347,13 @@ export interface GridOptions {
   readonly maskPaths?: readonly string[];
   /** How a tile that is not its cell's shape is handled. */
   readonly fit?: TileFit;
+  /**
+   * How the tiles are arranged. Anything but `grid` is composited tile by
+   * tile, because xstack can only tile a rectangle.
+   */
+  readonly composition?: Composition;
+  /** Which tile gets the large cell, as an index into `tiles`. */
+  readonly focusIndex?: number;
   /** Shows behind a letterboxed tile when there is no background image. */
   readonly frameColour?: string;
   /** Draw each person's name on their tile. */
@@ -399,11 +372,11 @@ export interface GridOptions {
 /**
  * Stack the finished per-person tracks into one grid.
  *
- * Two ways of assembling it. Without a background, xstack butts the cells
- * together, which is fast and exactly fills the frame. With one, each tile is
- * inset, given rounded corners through an alpha mask, and composited onto the
- * background with overlay — which costs real time per frame, because alpha
- * compositing is per-pixel work that xstack never has to do.
+ * Two ways of assembling it. An equal grid with no background is butted
+ * together with xstack, which is fast and exactly fills the frame. Anything
+ * else — a background, or an arrangement with cells of different sizes — is
+ * composited tile by tile with overlay, which costs real time per frame,
+ * because alpha compositing is per-pixel work that xstack never has to do.
  */
 export function gridArgs(
   tiles: readonly GridTile[],
@@ -414,8 +387,10 @@ export function gridArgs(
 ): string[] {
   if (tiles.length === 0) throw new Error('The grid needs at least one track');
   const fit = options.fit ?? DEFAULT_TILE_FIT;
+  const composition = options.composition ?? DEFAULT_COMPOSITION;
+  const focusIndex = options.focusIndex ?? 0;
   const frameColour = options.frameColour ?? DEFAULT_FRAME_COLOUR;
-  if (options.style && !options.maskPaths) {
+  if (options.style && (options.style.cornerRadius ?? 0) > 0 && !options.maskPaths) {
     throw new Error('A background needs rounded-corner masks; build them with roundedMaskArgs');
   }
   if (options.style && options.maskPaths && options.maskPaths.length !== tiles.length) {
@@ -468,9 +443,21 @@ export function gridArgs(
     for (const index of tileInputs) audioLabels.push(`[${index}:a]`);
   }
 
-  if (options.style) {
-    const { style } = options;
-    const boxes = tileRects(tiles, geometry, style.cellPadding, fit);
+  // A background, or any arrangement xstack cannot tile, is composited tile by
+  // tile onto a backdrop. With no background of its own, that backdrop is a
+  // flat frame colour -- which is what makes `speaker` and `spotlight` work
+  // without one, since those leave frame showing by construction.
+  const style: FrameStyle | undefined =
+    options.style ??
+    (needsCompositing(composition)
+      ? { background: frameColour, cellPadding: 0, cornerRadius: 0 }
+      : undefined);
+
+  if (style) {
+    const boxes = tileRects(tiles, geometry, style.cellPadding, fit, {
+      composition,
+      focusIndex,
+    });
 
     // Background: an image is scaled to cover and cropped, so it fills the
     // frame without distortion whatever shape it arrived in.
@@ -505,12 +492,19 @@ export function gridArgs(
     });
 
     boxes.forEach((box, index) => {
-      filters.push(`[${maskInputs[index]}:v]format=gray[m${index}]`);
       filters.push(
         `[${tileInputs[index]}:v]${tileScaleFilter(box.width, box.height, fit, frameColour)},` +
           `setsar=1,format=rgba[t${index}]`,
       );
-      filters.push(`[t${index}][m${index}]alphamerge[r${index}]`);
+      // Square corners need no mask, and building one would cost an input and
+      // a per-pixel merge for a shape that changes nothing.
+      const mask = maskInputs[index];
+      if (mask !== undefined) {
+        filters.push(`[${mask}:v]format=gray[m${index}]`);
+        filters.push(`[t${index}][m${index}]alphamerge[r${index}]`);
+      } else {
+        filters.push(`[t${index}]null[r${index}]`);
+      }
       filters.push(`[bg${index}][r${index}]overlay=${box.x}:${box.y}[bg${index + 1}]`);
     });
 
@@ -572,7 +566,10 @@ export function gridArgs(
   // so a rounded corner can never clip the text.
   if (options.labels?.engine === 'image') {
     const { images, inset } = options.labels;
-    const boxes = tileRects(tiles, geometry, options.style?.cellPadding ?? 0, fit);
+    const boxes = tileRects(tiles, geometry, style?.cellPadding ?? 0, fit, {
+      composition,
+      focusIndex,
+    });
 
     // Each label is its own small input and its own overlay. One full-frame
     // overlay would be tidier to write and much more expensive to run:
@@ -592,8 +589,8 @@ export function gridArgs(
     if (stream === '[composited]') filters.push('[composited]null[vout]');
   } else if (options.labels?.engine === 'drawtext') {
     const { labels } = options;
-    const padding = options.style?.cellPadding ?? 0;
-    const boxes = tileRects(tiles, geometry, padding, fit);
+    const padding = style?.cellPadding ?? 0;
+    const boxes = tileRects(tiles, geometry, padding, fit, { composition, focusIndex });
     const inset = Math.round(labels.fontSize * 0.6);
     const drawn = boxes.map((box, index) => {
       const tile = tiles[index];
@@ -736,36 +733,6 @@ export function escapeDrawtext(value: string): string {
     .replace(/'/g, "\u2019")
     .replace(/%/g, '\\%')
     .replace(/:/g, '\\:');
-}
-
-export interface CellBox {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-}
-
-/** Where each tile sits, in output pixels. */
-export function cellBoxes(
-  count: number,
-  geometry: { readonly width: number; readonly height: number },
-  padding: number,
-): CellBox[] {
-  const layout = gridLayout(count);
-  const cellWidth = Math.floor(geometry.width / layout.cols);
-  const cellHeight = Math.floor(geometry.height / layout.rows);
-  const boxes: CellBox[] = [];
-  for (let index = 0; index < count; index += 1) {
-    const col = index % layout.cols;
-    const row = Math.floor(index / layout.cols);
-    boxes.push({
-      x: col * cellWidth + padding,
-      y: row * cellHeight + padding,
-      width: even(cellWidth - padding * 2),
-      height: even(cellHeight - padding * 2),
-    });
-  }
-  return boxes;
 }
 
 

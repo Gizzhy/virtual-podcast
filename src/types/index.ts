@@ -1,4 +1,5 @@
 import type { Timestamp } from 'firebase/firestore';
+import type { RenderSettings } from '@/lib/render/settings';
 
 export type ParticipantRole = 'host' | 'guest';
 
@@ -62,6 +63,37 @@ export interface Session {
    */
   readonly startedAtServer: number | null;
   readonly stoppedAtServer: number | null;
+  /**
+   * How this session should be rendered, chosen on the settings page.
+   *
+   * Null for every session recorded before the page existed, and for one
+   * nobody has opened it for. The render falls back to its own defaults, so
+   * null is "nothing said" rather than "render nothing".
+   */
+  readonly renderSettings: RenderSettings | null;
+}
+
+/**
+ * A backdrop image the host uploaded, kept for reuse across sessions.
+ *
+ * Owned by the host account rather than by a session: the point of uploading
+ * your own backdrop is that you only do it once. The bytes live in R2 under
+ * `backdrops/<hostUid>/`, which is outside the `sessions/` prefix the render's
+ * --purge walks, so purging a session's recordings never takes the artwork
+ * with it.
+ */
+export interface BackdropAsset {
+  readonly id: string;
+  readonly hostUid: string;
+  readonly name: string;
+  readonly r2Key: string;
+  readonly contentType: string;
+  readonly bytes: number;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly createdAtServer: number;
+  /** `pending` until the upload is confirmed against R2. */
+  readonly state: 'pending' | 'ready';
 }
 
 export type TrackState = 'recording' | 'uploading' | 'complete' | 'failed';

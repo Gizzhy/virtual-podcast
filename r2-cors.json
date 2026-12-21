@@ -4,9 +4,22 @@
       "http://localhost:3000",
       "https://ourstudio.vercel.app"
     ],
-    "AllowedMethods": ["PUT", "GET", "HEAD"],
-    "AllowedHeaders": ["content-type", "content-length"],
-    "ExposeHeaders": ["ETag"],
+    "AllowedMethods": [
+      "PUT",
+      "GET",
+      "HEAD"
+    ],
+    "AllowedHeaders": [
+      "content-type",
+      "content-length",
+      "range"
+    ],
+    "ExposeHeaders": [
+      "ETag",
+      "Content-Range",
+      "Content-Length",
+      "Content-Type"
+    ],
     "MaxAgeSeconds": 3600
   }
 ]

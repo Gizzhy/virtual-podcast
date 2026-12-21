@@ -12,13 +12,14 @@ import {
 } from 'firebase/firestore';
 import { authedFetch } from '@/lib/auth';
 import { firestore } from '@/lib/firebase/client';
-import { asRecordingTrack, asSession, paths } from '@/lib/firebase/schema';
+import { asRecordingTrack, asSession, paths, sessionTracksQuery } from '@/lib/firebase/schema';
 import {
   buildSessionTimeline,
   type ParticipantTimeline,
   type PlacedSegment,
   type SessionTimeline,
 } from '@/lib/sessions/segments';
+import { describeSettings } from '@/lib/render/settings';
 import { useAuth } from '@/hooks/use-auth';
 import { formatBytes, formatClock, formatDuration } from '@/components/format';
 import { Button, Notice, Panel, Spinner, StatRow } from '@/components/ui';
@@ -177,9 +178,17 @@ function SessionCard({
           </h2>
           <p className="font-mono text-[11px] text-ink-400">{session.id}</p>
         </div>
-        <Link className="text-xs text-accent hover:underline" href={`/r/${session.roomId}`}>
-          Open the room
-        </Link>
+        <div className="flex items-center gap-3">
+          <Link
+            className="text-xs text-accent hover:underline"
+            href={`/sessions/${session.id}/settings`}
+          >
+            Render settings
+          </Link>
+          <Link className="text-xs text-accent hover:underline" href={`/r/${session.roomId}`}>
+            Open the room
+          </Link>
+        </div>
       </div>
 
       <div className="space-y-1">
@@ -239,7 +248,12 @@ function SessionCard({
       ) : null}
 
       <p className="font-mono text-[11px] text-ink-500">
-        npm run render -- {session.id}
+        npm run render -- {session.id} --hw
+      </p>
+      <p className="text-[11px] text-ink-500">
+        {session.renderSettings
+          ? `Look: ${describeSettings(session.renderSettings)}`
+          : 'No render settings saved yet — the render uses its defaults.'}
       </p>
     </Panel>
   );
@@ -269,10 +283,13 @@ export function SessionsClient() {
       // One tracks query per session. Fine at this scale, and the alternative
       // — a collection-group query — is deliberately denied by the rules,
       // because it is the one shape that could reach across rooms.
+      //
+      // sessionTracksQuery carries the hostUid filter the `list` rule requires;
+      // see its comment for why a bare collection read is refused outright.
       const loaded = await Promise.all(
         snapshot.docs.map(async (document) => {
           const session = asSession(document.id, document.data());
-          const trackSnapshot = await getDocs(collection(db, paths.tracks(session.id)));
+          const trackSnapshot = await getDocs(sessionTracksQuery(db, session.id, uid));
           const tracks = trackSnapshot.docs.map((trackDoc) =>
             asRecordingTrack(trackDoc.id, trackDoc.data()),
           );

@@ -96,6 +96,17 @@ service cloud.firestore {
       }
     }
 
+    // Backdrop images belong to a host account, not to a session: the point of
+    // uploading one is that you only do it once. Written by the server only,
+    // for the same reason sessions and tracks are — the R2 object key is what
+    // an upload is authorized against, and a client that could choose its own
+    // key could write over somebody else's artwork, or over a recording.
+    match /backdrops/{backdropId} {
+      allow get: if signedIn() && resource.data.hostUid == request.auth.uid;
+      allow list: if signedIn() && resource.data.hostUid == request.auth.uid;
+      allow write: if false; // server only
+    }
+
     match /sessions/{sessionId} {
       // Readable by the host, by anyone listed on the session, and by anyone
       // who is a participant of the session's room.

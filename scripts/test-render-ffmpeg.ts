@@ -24,6 +24,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { buildSessionTimeline } from '../src/lib/sessions/segments';
 import { buildRenderPlan, type ParticipantPlan } from '../src/lib/render/plan';
+import { compositionBoxes } from '../src/lib/render/layout';
 import {
   cellBoxes,
   enhancePassArgs,
@@ -931,6 +932,112 @@ async function main(): Promise<void> {
         const insideTile = await pixelAt(fitFramed, rect.x + 100, rect.y + Math.floor(rect.height / 2), 2);
         check('fit: and the picture is not tinted by it',
           !near(insideTile, MAGENTA, 60), `rgb(${insideTile.join(',')})`);
+      }
+
+      // ── Speaker and spotlight ───────────────────────────────────────────
+      //
+      // The first arrangements with cells of different sizes, and the first
+      // that leave frame showing by construction. The arithmetic is checked
+      // offline; what is checked here is that it survives contact with
+      // ffmpeg — that the gap the numbers describe is really a gap in the
+      // finished file, and not a tile scaled over it.
+      {
+        const frameColour = [0x10, 0x10, 0x14];
+
+        const speakerFile = path.join(outDir, 'final-speaker.mp4');
+        await runFfmpeg(
+          gridArgs(tiles, plan.durationMs, speakerFile, GEOMETRY, { composition: 'speaker' }),
+          { label: 'speaker grid' },
+        );
+        const speakerBoxes = compositionBoxes('speaker', tiles.length, GEOMETRY, 0, 0);
+        const big = speakerBoxes[0];
+        const small = speakerBoxes[1];
+        if (!big || !small) throw new Error('no speaker boxes');
+
+        const speakerSize = await probeFile(speakerFile);
+        check('speaker: the frame is still 1080p',
+          speakerSize.width === GEOMETRY.width && speakerSize.height === GEOMETRY.height,
+          `${speakerSize.width}x${speakerSize.height}`);
+
+        const bigCentre = await pixelAt(
+          speakerFile,
+          big.x + Math.floor(big.width / 2),
+          big.y + Math.floor(big.height / 2),
+          2,
+        );
+        check('speaker: the large cell holds picture',
+          !near(bigCentre, frameColour, 20), `rgb(${bigCentre.join(',')})`);
+
+        const smallCentre = await pixelAt(
+          speakerFile,
+          small.x + Math.floor(small.width / 2),
+          small.y + Math.floor(small.height / 2),
+          2,
+        );
+        check('speaker: so does the small one',
+          !near(smallCentre, frameColour, 20), `rgb(${smallCentre.join(',')})`);
+
+        // The column is centred vertically, so there is frame above it. If a
+        // tile had been stretched to its whole cell instead, this would be
+        // picture -- which is exactly the bug that hid the backdrop behind
+        // black bars the first time around.
+        if (small.y > 8) {
+          const aboveColumn = await pixelAt(
+            speakerFile,
+            small.x + Math.floor(small.width / 2),
+            Math.floor(small.y / 2),
+            2,
+          );
+          check('speaker: and the space above the column is frame, not picture',
+            near(aboveColumn, frameColour, 24), `rgb(${aboveColumn.join(',')})`);
+        }
+
+        // Focus is an index into the tiles, and swapping it must produce a
+        // valid graph and a different frame -- the same video would mean the
+        // focus was silently ignored.
+        const focusedFile = path.join(outDir, 'final-speaker-focus.mp4');
+        await runFfmpeg(
+          gridArgs(tiles, plan.durationMs, focusedFile, GEOMETRY, {
+            composition: 'speaker',
+            focusIndex: 1,
+          }),
+          { label: 'speaker grid, second person focused' },
+        );
+        const focusedSize = await probeFile(focusedFile);
+        check('speaker: focusing the other person still renders a full frame',
+          focusedSize.width === GEOMETRY.width && focusedSize.height === GEOMETRY.height,
+          `${focusedSize.width}x${focusedSize.height}`);
+
+        const spotlightFile = path.join(outDir, 'final-spotlight.mp4');
+        await runFfmpeg(
+          gridArgs(tiles, plan.durationMs, spotlightFile, GEOMETRY, { composition: 'spotlight' }),
+          { label: 'spotlight grid' },
+        );
+        const spotBoxes = compositionBoxes('spotlight', tiles.length, GEOMETRY, 0, 0);
+        const strip = spotBoxes[1];
+        if (!strip) throw new Error('no spotlight boxes');
+        // Several points across the strip, because the test pattern has dark
+        // patches of its own and one of them landing on the probe would read
+        // as flat frame colour. Any point that is clearly not the frame colour
+        // proves a picture is there.
+        const stripSamples = await Promise.all(
+          [0.25, 0.5, 0.75].map((across) =>
+            pixelAt(
+              spotlightFile,
+              strip.x + Math.floor(strip.width * across),
+              strip.y + Math.floor(strip.height / 2),
+              2,
+            ),
+          ),
+        );
+        check('spotlight: the strip along the bottom holds picture',
+          stripSamples.some((sample) => !near(sample, frameColour, 24)),
+          stripSamples.map((sample) => `rgb(${sample.join(',')})`).join(' '));
+        if (strip.x > 8) {
+          const besideStrip = await pixelAt(spotlightFile, Math.floor(strip.x / 2), strip.y + 4, 2);
+          check('spotlight: and the space beside it is frame, not picture',
+            near(besideStrip, frameColour, 24), `rgb(${besideStrip.join(',')})`);
+        }
       }
 
       // ── Labels, drawn here and overlaid ─────────────────────────────────
