@@ -28,10 +28,10 @@ src/hooks/          use-auth, use-capability, use-devices, use-recording,
 src/lib/media/      capture.ts (locked getUserMedia config), microphone.ts, mic-check.ts
 src/lib/recording/  chunk-store (IndexedDB), recorder, slicing, uploader, upload-manager
 src/lib/render/     plan, layout, settings, commands, audio, labels, clipping,
-                    captions, speech-level          — all PURE, all tested
+                    captions, speech-level, transcript  — all PURE, all tested
 src/lib/preview/    frames.ts (one still frame per recording, for the preview)
 src/lib/firebase/   client, admin, schema, sessions-admin, tracks-admin,
-                    backdrops-admin
+                    backdrops-admin, transcripts-admin
 src/lib/sessions/   segments.ts (groups tracks into a session timeline),
                     cleanup.ts (PURE: which keys a session owns), cleanup-admin.ts
 scripts/render.ts   the render CLI
@@ -235,6 +235,41 @@ credits the wrong person on this very session, because Whisper timestamped the
 overhearing copy 60 ms earlier. Levels are averaged as power, not decibels, or
 one silent frame mid-word would condemn the word.
 
+**A cue is never shorter than the words in it.** The overlap resolver used to
+trim a cue to a flat 450 ms, and on a real session that put thirteen words on
+screen for 570 ms, because a one-word "hello" overlapped the sentence and was
+louder across the overlap — both cues unreadable instead of one.
+`requiredDurationMs` is now the floor: as long as the cue's own words take to
+say, and never under `minDurationMs`. That has a consequence worth stating,
+since it looks like a shortcut and is not: a cue already lasts exactly as long
+as it needs, so there is no slack to shorten, and **an overlap can only be
+resolved by one cue going entirely**. The band goes to whichever carries more
+speech, because a lone word overlapping a sentence is nearly always a fragment
+of that sentence the bleed matcher could not pair. Nothing leaves the
+transcript — `captions.srt` and every per-person `.srt` keep it, and
+`report.txt` counts the drops. `extendShortCues` then runs a SECOND time on the
+merged timeline, because the first pass capped each cue at its own speaker's
+next cue and a drop can take that neighbour away, which once left eight cues
+under the minimum and one of 1 ms.
+
+**The transcript is corrected on the page, between renders.** Whisper mishears
+names, which are the words a listener notices. So the render publishes the
+merged cue list to `sessions/{id}/transcript/current` — ONE document at a known
+id, read with `get`, so none of the care a `list` rule demands applies, and off
+the session document because `/sessions` reads those to draw its list and has
+no use for thousands of cues. A cue is addressed by `(slug, startMs)`, not by
+index, which moves the moment anything is dropped, and not by text, which is
+the thing being changed. Corrections are applied per speaker BEFORE the merge,
+so the per-person `.srt` says what the burn-in says. A correction that matches
+no cue is reported **stale** rather than slid onto the nearest one: a
+re-transcribe at a different `--enhance` moves every start time, and applying a
+correction to the wrong cue is worse than not applying it. Only text is
+editable — timing came from the audio, and the speaker is decided by whose
+track the words were found on, which is firmer than a reader's memory of the
+room. Reading is lenient, the route that writes is strict, exactly as with
+render settings. Transcripts are cached, so correcting a name costs a re-encode
+and no transcription at all.
+
 **Captions are placed above the name labels, not merely at the bottom.** A
 centred caption and a bottom-left label occupy the same pixels in a two-up
 grid, so `captionBand` lifts the strip above the highest label box, recomputed
@@ -280,7 +315,10 @@ clock, ~13× less CPU).
   it is the slow step (a four-person half-hour is two hours of audio, ~10–15
   min on Metal the first time, near zero after). `--caption-size s|m|l`,
   `--caption-names`, `--caption-language` (auto-detects), `--caption-model`,
-  `--whisper <path>`. Needs `npm run captions:model` once.
+  `--whisper <path>`. Needs `npm run captions:model` once. Each run publishes
+  its cue list to `/sessions/<id>/settings` for correction, and applies any
+  correction saved there — `--bleed-source <slug>` settles attribution for a
+  microphone that plainly heard the call.
 - `--nudge "<name>=+40ms"`, `--ffmpeg`/`FFMPEG_PATH`, `--purge`, `--dry-run`.
 
 Every run prints which ffmpeg it chose and what that build can do, which
@@ -308,12 +346,13 @@ which only matters for `--labels-engine drawtext`.
 
 ```
 npm run dev          npm run build         npm run lint      npm run typecheck
-npm test             # 821 offline assertions, no network, no ffmpeg
+npm test             # 860 offline assertions, no network, no ffmpeg
 npm run test:all     # adds test:render:ffmpeg (92, real encodes + pixel probes)
 npm run check:r2     # exercises real multipart upload incl. a must-fail case
 npm run render -- <sessionId> --hw   # reads the session's saved settings
 npm run cleanup:sessions -- --keep <sessionId> --dry-run   # always dry-run first
 npm run captions:model --list        # whisper models; install one before --captions
+npm run test:transcript              # the editable transcript, offline
 ```
 
 Run `npm test`, `npm run lint` and `npm run build` before committing. The
@@ -335,10 +374,6 @@ comment explaining it.
   likely shape is one grid encode per interval between events, concatenated,
   because a filter graph cannot be rewired mid-stream. Raw per-person tracks
   must stay untouched.
-- **Captions part 2**: edit the transcript on the settings page before
-  rendering — a list of (time, speaker, text) so misheard words and names can
-  be fixed, saved on the session, and used by both the burn-in and the .srt
-  export. The cues already carry the words they were built from, for this.
 - **Phase 7**: per-person video backgrounds, **live call only**, via LiveKit
   track processors. Recordings stay clean — this must never touch what
   MediaRecorder writes.

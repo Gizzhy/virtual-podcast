@@ -30,8 +30,17 @@ export const paths = {
   participants: (roomId: string) => `rooms/${roomId}/participants`,
   sessions: 'sessions',
   tracks: (sessionId: string) => `sessions/${sessionId}/tracks`,
+  transcript: (sessionId: string) => `sessions/${sessionId}/transcript`,
   backdrops: 'backdrops',
 } as const;
+
+/**
+ * The editable transcript: one document at a known id, so the page reads it
+ * with `get` and no `list` rule is involved. See transcripts-admin.ts.
+ */
+export function transcriptDoc(db: Firestore, sessionId: string): DocumentReference {
+  return doc(db, paths.transcript(sessionId), 'current');
+}
 
 export function roomsCollection(db: Firestore): CollectionReference {
   return collection(db, paths.rooms);

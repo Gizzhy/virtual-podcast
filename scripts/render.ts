@@ -137,6 +137,16 @@ import { loadSessionWithSettings } from '../src/lib/firebase/sessions-admin';
 import { listSessionTracks } from '../src/lib/firebase/tracks-admin';
 import { buildSessionTimeline } from '../src/lib/sessions/segments';
 import {
+  applyTranscriptEdits,
+  cueRecordsOf,
+  NO_TRANSCRIPT_EDITS,
+  type TranscriptEdits,
+} from '../src/lib/render/transcript';
+import {
+  loadTranscriptEdits,
+  publishTranscript,
+} from '../src/lib/firebase/transcripts-admin';
+import {
   buildRenderPlan,
   defaultSampleStart,
   resolveNudges,
@@ -871,6 +881,8 @@ async function buildCaptions(params: {
   readonly durationMs: number;
   readonly labelBoxes: readonly LabelBox[];
   readonly enhanced: boolean;
+  readonly sessionId: string;
+  readonly edits: TranscriptEdits;
 }): Promise<CaptionBuild> {
   const model = findModel(params.options.captionModel);
   if (!(await modelInstalled(model))) {
@@ -1062,7 +1074,31 @@ async function buildCaptions(params: {
     );
   }
 
-  const perSpeaker = deduped.speakers.map((speaker) => buildCues(speaker, CAPTION_LIMITS));
+  // The host's corrections, applied per speaker and BEFORE the merge, so the
+  // per-person .srt carries the same words the burn-in does. Keys are
+  // (slug, startMs) and merging changes neither, so a key taken from the
+  // merged list the settings page shows still matches a cue here.
+  const built = deduped.speakers.map((speaker) => buildCues(speaker, CAPTION_LIMITS));
+  const edited = built.map((cues) => applyTranscriptEdits(cues, params.edits, CAPTION_LIMITS));
+  const perSpeaker = edited.map((entry) => entry.cues);
+  const corrected = edited.reduce((sum, entry) => sum + entry.corrected, 0);
+  const removedByHost = edited.reduce((sum, entry) => sum + entry.removed, 0);
+  const stale = edited.flatMap((entry) => entry.stale);
+  if (corrected > 0 || removedByHost > 0) {
+    console.log(
+      `${GREEN}  transcript: ${corrected} cue(s) corrected, ` +
+        `${removedByHost} removed, as saved on the settings page${RESET}`,
+    );
+  }
+  if (stale.length > 0) {
+    // Named rather than applied to whatever is nearest: the transcript was
+    // rebuilt (a different --enhance or model moves every start time), so these
+    // corrections no longer point at a cue that exists.
+    console.log(
+      `${YELLOW}  transcript: ${stale.length} correction(s) no longer match any cue ` +
+        `and were NOT applied — the transcript was rebuilt since they were saved.${RESET}`,
+    );
+  }
   const merged = mergeCues(perSpeaker, energy, CAPTION_LIMITS);
 
   const metrics = captionMetrics(params.geometry, params.settings.size);
@@ -1107,11 +1143,32 @@ async function buildCaptions(params: {
     files.push(perPath);
   }
 
+  // Publish what actually ends up on screen, so the settings page edits the
+  // same list the viewer sees. Per-person cues the merge dropped are left out:
+  // nobody can usefully correct a caption that is not shown, and their words
+  // are still in that person's own .srt.
+  try {
+    const result = await publishTranscript(params.sessionId, cueRecordsOf(merged.cues));
+    console.log(
+      `${DIM}  transcript: published ${result.written} cue(s) ` +
+        `(${(result.bytes / 1000).toFixed(0)} kB) for editing at ` +
+        `/sessions/${params.sessionId}/settings${RESET}`,
+    );
+  } catch (error) {
+    // Publishing is a convenience for the NEXT render. The captions for this
+    // one are already written, so this must not take the render down.
+    console.log(
+      `${YELLOW}  transcript: could not publish the cue list for editing: ` +
+        `${error instanceof Error ? error.message : String(error)}${RESET}`,
+    );
+  }
+
   console.log(
     `${GREEN}captions: ${merged.cues.length} cue(s)${RESET} ${DIM}` +
       `${deduped.dropped.length} bleed run(s) reattributed, ` +
       `${deduped.unresolved.length} settled without direct evidence, ` +
-      `${merged.resolutions.length} overlap(s) resolved, band at y=${band.y}${RESET}`,
+      `${merged.resolutions.length} simultaneous cue(s) dropped for the band, `+
+      `band at y=${band.y}${RESET}`,
   );
   for (const score of deduped.scores) {
     if (!score.likelyNoHeadphones) continue;
@@ -1714,7 +1771,16 @@ function buildReport(
     lines.push(
       `  removed ${captions.bleedDropped} bleed run(s), ` +
         `${captions.unresolved} of them settled by track record or by who had it first, ` +
-        `resolved ${captions.overlapsResolved} overlap(s)`,
+        `and dropped ${captions.overlapsResolved} cue(s) that collided with a cue carrying more speech`,
+    );
+    lines.push(
+      '  A dropped cue is off the SCREEN only — captions.srt and every per-person',
+    );
+    lines.push(
+      '  .srt still carry its words, because the band holds two lines and a cue may',
+    );
+    lines.push(
+      "  not be shown for less time than its words take to say.",
     );
     lines.push(
       `  dropped ${captions.loopsDropped} looped word(s), ` +
@@ -2477,7 +2543,26 @@ async function main(): Promise<void> {
       : undefined;
 
     if (composed.captions.enabled) {
+      // Read leniently: a saved transcript that cannot be parsed costs the
+      // corrections, not the render. Part 2 of captions is a convenience laid
+      // over a pipeline that worked without it.
+      let edits = NO_TRANSCRIPT_EDITS;
+      try {
+        const stored = await loadTranscriptEdits(options.sessionId);
+        edits = stored.edits;
+        for (const problem of stored.problems) {
+          console.log(`${YELLOW}  transcript: ${problem}${RESET}`);
+        }
+      } catch (error) {
+        console.log(
+          `${YELLOW}  transcript: could not read saved corrections: ` +
+            `${error instanceof Error ? error.message : String(error)}${RESET}`,
+        );
+      }
+
       captionBuild = await buildCaptions({
+        sessionId: options.sessionId,
+        edits,
         tiles: rendered,
         participants: renderable,
         outDir: options.outDir,

@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import { SessionSettingsClient } from './settings-client';
+import { TranscriptEditor } from './transcript-editor';
 
 export const dynamic = 'force-dynamic';
 export const metadata = { title: 'Render settings · Studio' };
@@ -26,6 +27,9 @@ export default async function SessionSettingsPage({
       </p>
       <div className="mt-6">
         <SessionSettingsClient sessionId={id} />
+      </div>
+      <div className="mt-6">
+        <TranscriptEditor sessionId={id} />
       </div>
     </main>
   );

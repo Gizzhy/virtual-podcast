@@ -143,6 +143,18 @@ service cloud.firestore {
 
         allow write: if false; // server only
       }
+
+      // The transcript the host corrects between renders. One document at a
+      // known id, so this is a `get` and never a query: there is deliberately
+      // no `list` rule here, because there is nothing to enumerate. The cues
+      // are written by the render and the corrections by the API route, both
+      // with the Admin SDK, for the same reason sessions are server-written.
+      match /transcript/{docId} {
+        allow get: if signedIn()
+          && get(/databases/$(database)/documents/sessions/$(sessionId)).data.hostUid
+             == request.auth.uid;
+        allow write: if false; // server only
+      }
     }
   }
 }
