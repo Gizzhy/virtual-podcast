@@ -1,0 +1,458 @@
+{
+ "note": "Real Whisper output for the first 12s of session p8dm79qmw4x7my7m6s37. All three tracks transcribed the same opening; only one person spoke it.",
+ "sessionId": "p8dm79qmw4x7my7m6s37",
+ "speaker": "gideon-akinlotan",
+ "tracks": {
+  "gideon-akinlotan": [
+   {
+    "text": "hi",
+    "startMs": 190,
+    "endMs": 3440
+   },
+   {
+    "text": "hello",
+    "startMs": 3440,
+    "endMs": 3690
+   },
+   {
+    "text": "everybody",
+    "startMs": 3690,
+    "endMs": 4140
+   },
+   {
+    "text": "so",
+    "startMs": 4140,
+    "endMs": 4240
+   },
+   {
+    "text": "nice",
+    "startMs": 4240,
+    "endMs": 4440
+   },
+   {
+    "text": "to",
+    "startMs": 4440,
+    "endMs": 4540
+   },
+   {
+    "text": "have",
+    "startMs": 4540,
+    "endMs": 4740
+   },
+   {
+    "text": "you",
+    "startMs": 4740,
+    "endMs": 4890
+   },
+   {
+    "text": "here",
+    "startMs": 4890,
+    "endMs": 5120
+   },
+   {
+    "text": "good",
+    "startMs": 5120,
+    "endMs": 5290
+   },
+   {
+    "text": "morning",
+    "startMs": 5290,
+    "endMs": 5600
+   },
+   {
+    "text": "good",
+    "startMs": 5600,
+    "endMs": 5770
+   },
+   {
+    "text": "afternoon",
+    "startMs": 5770,
+    "endMs": 6160
+   },
+   {
+    "text": "good",
+    "startMs": 6160,
+    "endMs": 6350
+   },
+   {
+    "text": "evening",
+    "startMs": 6350,
+    "endMs": 7000
+   },
+   {
+    "text": "whatever",
+    "startMs": 7000,
+    "endMs": 7410
+   },
+   {
+    "text": "time",
+    "startMs": 7410,
+    "endMs": 7470
+   },
+   {
+    "text": "you're",
+    "startMs": 7470,
+    "endMs": 7850
+   },
+   {
+    "text": "listening",
+    "startMs": 7850,
+    "endMs": 8270
+   },
+   {
+    "text": "to",
+    "startMs": 8270,
+    "endMs": 8360
+   },
+   {
+    "text": "this",
+    "startMs": 8360,
+    "endMs": 8550
+   },
+   {
+    "text": "recording",
+    "startMs": 8550,
+    "endMs": 9000
+   },
+   {
+    "text": "we",
+    "startMs": 9000,
+    "endMs": 9280
+   },
+   {
+    "text": "have",
+    "startMs": 9280,
+    "endMs": 10320
+   },
+   {
+    "text": "testimony",
+    "startMs": 10320,
+    "endMs": 10800
+   },
+   {
+    "text": "i",
+    "startMs": 10800,
+    "endMs": 10860
+   },
+   {
+    "text": "came",
+    "startMs": 10860,
+    "endMs": 11040
+   },
+   {
+    "text": "with",
+    "startMs": 11040,
+    "endMs": 11290
+   },
+   {
+    "text": "me",
+    "startMs": 11290,
+    "endMs": 11480
+   },
+   {
+    "text": "so",
+    "startMs": 11480,
+    "endMs": 14800
+   }
+  ],
+  "okongooooo": [
+   {
+    "text": "Hi,",
+    "startMs": 330,
+    "endMs": 760
+   },
+   {
+    "text": "hello",
+    "startMs": 760,
+    "endMs": 3170
+   },
+   {
+    "text": "everybody.",
+    "startMs": 3170,
+    "endMs": 4000
+   },
+   {
+    "text": "So",
+    "startMs": 4000,
+    "endMs": 4090
+   },
+   {
+    "text": "nice",
+    "startMs": 4090,
+    "endMs": 4270
+   },
+   {
+    "text": "to",
+    "startMs": 4270,
+    "endMs": 4360
+   },
+   {
+    "text": "have",
+    "startMs": 4360,
+    "endMs": 4530
+   },
+   {
+    "text": "you",
+    "startMs": 4530,
+    "endMs": 4670
+   },
+   {
+    "text": "here.",
+    "startMs": 4670,
+    "endMs": 5000
+   },
+   {
+    "text": "Good",
+    "startMs": 5000,
+    "endMs": 5140
+   },
+   {
+    "text": "morning,",
+    "startMs": 5140,
+    "endMs": 5460
+   },
+   {
+    "text": "good",
+    "startMs": 5460,
+    "endMs": 5590
+   },
+   {
+    "text": "afternoon,",
+    "startMs": 5590,
+    "endMs": 6000
+   },
+   {
+    "text": "good",
+    "startMs": 6000,
+    "endMs": 6240
+   },
+   {
+    "text": "evening.",
+    "startMs": 6240,
+    "endMs": 6600
+   },
+   {
+    "text": "Whatever",
+    "startMs": 7060,
+    "endMs": 7330
+   },
+   {
+    "text": "time",
+    "startMs": 7330,
+    "endMs": 7410
+   },
+   {
+    "text": "you're",
+    "startMs": 7410,
+    "endMs": 7690
+   },
+   {
+    "text": "listening",
+    "startMs": 7690,
+    "endMs": 8050
+   },
+   {
+    "text": "to",
+    "startMs": 8050,
+    "endMs": 8370
+   },
+   {
+    "text": "this",
+    "startMs": 8370,
+    "endMs": 8610
+   },
+   {
+    "text": "recording,",
+    "startMs": 8610,
+    "endMs": 9290
+   },
+   {
+    "text": "we",
+    "startMs": 9290,
+    "endMs": 9410
+   },
+   {
+    "text": "have",
+    "startMs": 9410,
+    "endMs": 10230
+   },
+   {
+    "text": "testimony",
+    "startMs": 10230,
+    "endMs": 10430
+   },
+   {
+    "text": "I",
+    "startMs": 10430,
+    "endMs": 10510
+   },
+   {
+    "text": "came",
+    "startMs": 10510,
+    "endMs": 10830
+   },
+   {
+    "text": "with",
+    "startMs": 10830,
+    "endMs": 11160
+   },
+   {
+    "text": "me",
+    "startMs": 11160,
+    "endMs": 11280
+   },
+   {
+    "text": "here,",
+    "startMs": 11280,
+    "endMs": 11640
+   },
+   {
+    "text": "I",
+    "startMs": 11640,
+    "endMs": 11730
+   },
+   {
+    "text": "can",
+    "startMs": 11730,
+    "endMs": 12000
+   }
+  ],
+  "oluwanifemi": [
+   {
+    "text": "Hi,",
+    "startMs": 130,
+    "endMs": 3120
+   },
+   {
+    "text": "hello",
+    "startMs": 3120,
+    "endMs": 3450
+   },
+   {
+    "text": "everybody,",
+    "startMs": 3450,
+    "endMs": 4080
+   },
+   {
+    "text": "so",
+    "startMs": 4080,
+    "endMs": 4180
+   },
+   {
+    "text": "nice",
+    "startMs": 4180,
+    "endMs": 4370
+   },
+   {
+    "text": "to",
+    "startMs": 4370,
+    "endMs": 4460
+   },
+   {
+    "text": "have",
+    "startMs": 4460,
+    "endMs": 4650
+   },
+   {
+    "text": "you",
+    "startMs": 4650,
+    "endMs": 4790
+   },
+   {
+    "text": "here.",
+    "startMs": 4790,
+    "endMs": 5280
+   },
+   {
+    "text": "Good",
+    "startMs": 5280,
+    "endMs": 5520
+   },
+   {
+    "text": "morning,",
+    "startMs": 5520,
+    "endMs": 6170
+   },
+   {
+    "text": "good",
+    "startMs": 6170,
+    "endMs": 6310
+   },
+   {
+    "text": "afternoon,",
+    "startMs": 6310,
+    "endMs": 7000
+   },
+   {
+    "text": "evening.",
+    "startMs": 7000,
+    "endMs": 7420
+   },
+   {
+    "text": "Whatever",
+    "startMs": 7420,
+    "endMs": 7670
+   },
+   {
+    "text": "time",
+    "startMs": 7670,
+    "endMs": 7840
+   },
+   {
+    "text": "you're",
+    "startMs": 7840,
+    "endMs": 8100
+   },
+   {
+    "text": "listening",
+    "startMs": 8100,
+    "endMs": 8410
+   },
+   {
+    "text": "to",
+    "startMs": 8410,
+    "endMs": 8470
+   },
+   {
+    "text": "this",
+    "startMs": 8470,
+    "endMs": 8600
+   },
+   {
+    "text": "recording,",
+    "startMs": 8600,
+    "endMs": 9000
+   },
+   {
+    "text": "we",
+    "startMs": 9000,
+    "endMs": 9250
+   },
+   {
+    "text": "have",
+    "startMs": 9250,
+    "endMs": 9750
+   },
+   {
+    "text": "testimony",
+    "startMs": 9750,
+    "endMs": 10880
+   },
+   {
+    "text": "from",
+    "startMs": 10880,
+    "endMs": 11160
+   },
+   {
+    "text": "Akinwumi,",
+    "startMs": 11160,
+    "endMs": 11860
+   },
+   {
+    "text": "Akinwoto,",
+    "startMs": 11860,
+    "endMs": 12560
+   }
+  ]
+ }
+}

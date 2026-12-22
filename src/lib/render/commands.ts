@@ -367,6 +367,26 @@ export interface GridOptions {
   readonly audioFiles?: readonly string[];
   /** Extra stages applied to the mix, e.g. loudness normalisation. */
   readonly mixStages?: readonly string[];
+  /** Burned-in captions, as one pre-timed image stream. */
+  readonly captions?: CaptionTrack;
+}
+
+/**
+ * A finished caption track, ready to overlay.
+ *
+ * One ffmpeg input and one overlay, whatever the session's length: the images
+ * and their durations are already written into a concat list by the caller, so
+ * the cost here does not grow with the number of cues. The alternative, an
+ * input and an `overlay ... enable='between(t,a,b)'` per cue, costs a decoder
+ * and a filter per line of dialogue — several hundred of each on a
+ * thirty-minute session, which ffmpeg will attempt and your machine will feel.
+ */
+export interface CaptionTrack {
+  /** Path to the concat list; see captionConcatList(). */
+  readonly concatList: string;
+  /** Where the strip sits on the frame. Constant for the whole render. */
+  readonly x: number;
+  readonly y: number;
 }
 
 /**
@@ -581,12 +601,12 @@ export function gridArgs(
       if (!box) return;
       const at = labelPlacement(box, image, inset);
       args.push('-loop', '1', '-framerate', String(fps), '-t', duration, '-i', image.path);
-      const next = index === images.length - 1 ? '[vout]' : `[lab${index}]`;
+      const next = index === images.length - 1 ? '[labelled]' : `[lab${index}]`;
       filters.push(`${stream}[${input}:v]overlay=${at.x}:${at.y}:format=auto${next}`);
       stream = next;
       input += 1;
     });
-    if (stream === '[composited]') filters.push('[composited]null[vout]');
+    if (stream === '[composited]') filters.push('[composited]null[labelled]');
   } else if (options.labels?.engine === 'drawtext') {
     const { labels } = options;
     const padding = style?.cellPadding ?? 0;
@@ -601,9 +621,28 @@ export function gridArgs(
         `fontsize=${labels.fontSize}:fontcolor=white:box=1:boxcolor=black@0.45:boxborderw=${inset}`
       );
     });
-    filters.push(`[composited]${drawn.join(',')}[vout]`);
+    filters.push(`[composited]${drawn.join(',')}[labelled]`);
   } else {
-    filters.push('[composited]null[vout]');
+    filters.push('[composited]null[labelled]');
+  }
+
+  // Captions last of all, over the names as well as the picture.
+  //
+  // One input and one overlay however many cues there are: the concat demuxer
+  // holds each image for the duration written beside it, so the cue timings
+  // are carried by the input rather than by the filter graph. `-safe 0`
+  // because the list names absolute paths, which the demuxer refuses by
+  // default.
+  if (options.captions) {
+    args.push('-f', 'concat', '-safe', '0', '-i', options.captions.concatList);
+    filters.push(`[${input}:v]format=rgba[cap]`);
+    filters.push(
+      `[labelled][cap]overlay=${options.captions.x}:${options.captions.y}:` +
+        'format=auto:eof_action=pass[vout]',
+    );
+    input += 1;
+  } else {
+    filters.push('[labelled]null[vout]');
   }
 
   // normalize=0: amix otherwise divides every input by the number of inputs,

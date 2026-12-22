@@ -15,3 +15,6 @@ next-env.d.ts
 render-output/
 service-account.json
 renders/
+
+# whisper.cpp models, downloaded with npm run captions:model
+models/

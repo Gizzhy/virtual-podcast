@@ -27,8 +27,8 @@ src/hooks/          use-auth, use-capability, use-devices, use-recording,
                     use-mic-level, use-clock-offset, use-studio-room
 src/lib/media/      capture.ts (locked getUserMedia config), microphone.ts, mic-check.ts
 src/lib/recording/  chunk-store (IndexedDB), recorder, slicing, uploader, upload-manager
-src/lib/render/     plan, layout, settings, commands, audio, labels, clipping
-                                                          — all PURE, all tested
+src/lib/render/     plan, layout, settings, commands, audio, labels, clipping,
+                    captions, speech-level          — all PURE, all tested
 src/lib/preview/    frames.ts (one still frame per recording, for the preview)
 src/lib/firebase/   client, admin, schema, sessions-admin, tracks-admin,
                     backdrops-admin
@@ -36,7 +36,10 @@ src/lib/sessions/   segments.ts (groups tracks into a session timeline),
                     cleanup.ts (PURE: which keys a session owns), cleanup-admin.ts
 scripts/render.ts   the render CLI
 scripts/cleanup-sessions.ts  the delete CLI
-scripts/lib/        ffmpeg-path, ffmpeg, ffprobe, label-png, duration, env
+scripts/captions-model.ts    installs a whisper.cpp model
+scripts/lib/        ffmpeg-path, ffmpeg, ffprobe, label-png, duration, env,
+                    whisper (run + cache), caption-png, energy
+models/             whisper.cpp models, gitignored, downloaded on request
 assets/fonts/       Inter SemiBold (SIL OFL) — bundled, see Labels below
 public/backdrops/   dusk.jpg — the preset backdrop. In public/ because the
                     settings page previews the same file the render reads.
@@ -90,7 +93,9 @@ one path or one set of bytes.
 
 **Clock offset, not the beep, aligns the tracks.** NTP-style:
 `offset = serverTime + rtt/2 − t1`, median of the fastest half of several
-probes, good to about ±15 ms. The 3-2-1 countdown beep is a backup sync marker
+probes, aiming for about ±15 ms — though a real session reported 53–68 ms per
+track, which is why captions never trust a single lag measurement. The 3-2-1
+countdown beep is a backup sync marker
 for a human, not the mechanism.
 
 **Segments: one person is not one track.** A crash or rejoin gives somebody
@@ -164,6 +169,79 @@ is still recording is refused without `--force`. `/sessions` has the same thing
 for one session behind a two-click confirm; the server has no `renders/`, and
 the reply says so rather than implying it tidied your disk.
 
+**Captions are burned in as one image stream, not one overlay per cue.** This
+ffmpeg has neither freetype nor libass, so `drawtext` and `subtitles` are both
+unavailable; caption strips are drawn in Node with the bundled Inter, exactly
+like labels. The naive burn-in — an input and an `overlay ...
+enable='between(t,a,b)'` per cue — costs a decoder and a filter per line of
+dialogue, several hundred of each on a half-hour session. Instead every cue is
+one frame of a single `concat`-demuxer stream with its duration beside it, so
+the cue timing is carried by the input and the graph gains exactly one overlay
+however long the session. Measured before it was built: frame-exact boundaries
+and no drift after 59 transitions. Gaps are an explicit transparent PNG,
+because the demuxer has no notion of a hole and would otherwise hold the last
+caption until the next replaced it.
+
+**Each person's own track is transcribed, which is why attribution is free.**
+whisper.cpp (Metal) runs over the enhanced mono wav per participant, so there
+is no diarisation to get wrong — each file contains one person by
+construction. Word timing comes from `-ml 1 --split-on-word`, which emits one
+word per *segment*, plus `-dtw`; the token arrays in `--output-json-full`
+carry the same thing in a shape that moves between releases. The per-person
+tracks already begin at session t=0 (a leading `gap` piece pads them), so
+Whisper's timestamps are session-relative with no arithmetic. Transcripts
+cache on a hash of the audio actually fed to Whisper, so a re-render is free
+and a re-render at a different `--enhance` correctly re-transcribes.
+
+**Mic bleed is decided by TIMING, and per utterance, not per pair.** Two
+earlier designs were wrong and a real session (`p8dm79qmw4x7my7m6s37`) killed
+both. Comparing each word against its own track's median speech level is wrong
+because a track that is mostly quiet with the call bleeding into it makes the
+bleed look loud, so the quiet track wins and the person speaking is deleted;
+comparing absolute levels is wrong because every track is normalised to −16
+LUFS, which measures the normaliser. Levels now count only as a blunt
+secondary signal, on a gap of 12 dB or more, taken from the RAW wav.
+
+The primary signal is that bleed arrives late, by the call latency. One lag
+measurement cannot show that, because two tracks' alignment on the session
+timeline carries an error of the same size (clock uncertainty here was 53–68 ms
+per track, not the ±15 ms the probe aims for). **Two modes of lag can.**
+`sampleLags` cross-correlates the pair in 8 s windows and `estimateLagModes`
+splits the measurements in two: whichever mode a phrase sits in says who was
+the source, and that is true whatever the unknown timeline offset is, because
+the offset shifts both modes equally.
+
+**The unit of decision is the utterance, not the pair.** Three microphones hear
+the same phrase, so three independent pairwise verdicts are cast and they need
+not agree. They did not: gideon beat okongooooo on timing, oluwanifemi beat
+gideon, okongooooo beat oluwanifemi — and applied one edge at a time that cycle
+deleted the host's own opening from his own track and scattered it in pieces
+across the two tracks that merely overheard it, while the report said in the
+same breath that gideon was the source 190× and oluwanifemi the copy 190×.
+Detecting the cycle afterwards does not help, because one of the three always
+survives; it is just the wrong one. So every verdict touching the same words is
+unioned (`find`/`union` over `track:word`) into one utterance which gets
+exactly ONE owner: declared source loses, then net verdicts among its own
+tracks, then which microphone is the copy more often across the whole session,
+then earliest. One owner makes contradiction impossible rather than patched,
+and keeps the guarantee for free — there is always a winner, so a phrase is
+never removed from every track.
+
+`--bleed-source <slug>` is a human declaration that outranks every measurement,
+for the case where somebody plainly was not wearing headphones; `report.txt`
+names them under `Microphones`. The last resort, earliest timestamp, is the
+weakest link and a test says so: with no modes, no level and no declaration it
+credits the wrong person on this very session, because Whisper timestamped the
+overhearing copy 60 ms earlier. Levels are averaged as power, not decibels, or
+one silent frame mid-word would condemn the word.
+
+**Captions are placed above the name labels, not merely at the bottom.** A
+centred caption and a bottom-left label occupy the same pixels in a two-up
+grid, so `captionBand` lifts the strip above the highest label box, recomputed
+from the same `tileRects` + `labelPlacement` the overlay arguments use. Two
+cues never share the band: it holds two lines, and stacking a second speaker
+would make it four, so simultaneous speech is resolved by level and reported.
+
 ## Render pipeline
 
 `npm run render -- <sessionId> [flags]`
@@ -197,6 +275,12 @@ clock, ~13× less CPU).
 - `--no-background`, `--no-labels`, `--ignore-settings` — override a session
   that turned something on. Passing both a flag and its `--no-` form is
   refused rather than resolved.
+- `--captions` — transcribe locally, burn captions into `final.mp4`, and write
+  `captions.srt`, `captions.vtt` and one `.srt` per person. Off by default:
+  it is the slow step (a four-person half-hour is two hours of audio, ~10–15
+  min on Metal the first time, near zero after). `--caption-size s|m|l`,
+  `--caption-names`, `--caption-language` (auto-detects), `--caption-model`,
+  `--whisper <path>`. Needs `npm run captions:model` once.
 - `--nudge "<name>=+40ms"`, `--ffmpeg`/`FFMPEG_PATH`, `--purge`, `--dry-run`.
 
 Every run prints which ffmpeg it chose and what that build can do, which
@@ -224,11 +308,12 @@ which only matters for `--labels-engine drawtext`.
 
 ```
 npm run dev          npm run build         npm run lint      npm run typecheck
-npm test             # 705 offline assertions, no network, no ffmpeg
-npm run test:all     # adds test:render:ffmpeg (83, real encodes + pixel probes)
+npm test             # 821 offline assertions, no network, no ffmpeg
+npm run test:all     # adds test:render:ffmpeg (92, real encodes + pixel probes)
 npm run check:r2     # exercises real multipart upload incl. a must-fail case
 npm run render -- <sessionId> --hw   # reads the session's saved settings
 npm run cleanup:sessions -- --keep <sessionId> --dry-run   # always dry-run first
+npm run captions:model --list        # whisper models; install one before --captions
 ```
 
 Run `npm test`, `npm run lint` and `npm run build` before committing. The
@@ -250,6 +335,10 @@ comment explaining it.
   likely shape is one grid encode per interval between events, concatenated,
   because a filter graph cannot be rewired mid-stream. Raw per-person tracks
   must stay untouched.
+- **Captions part 2**: edit the transcript on the settings page before
+  rendering — a list of (time, speaker, text) so misheard words and names can
+  be fixed, saved on the session, and used by both the burn-in and the .srt
+  export. The cues already carry the words they were built from, for this.
 - **Phase 7**: per-person video backgrounds, **live call only**, via LiveKit
   track processors. Recordings stay clean — this must never touch what
   MediaRecorder writes.

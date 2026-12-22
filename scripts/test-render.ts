@@ -1619,8 +1619,44 @@ async function main(): Promise<void> {
     check('settings: no backdrop is explicit too, so a session cannot sneak one in',
       renderCommandWithFlags('abc123', DEFAULT_RENDER_SETTINGS).includes('--no-background'));
     check('settings: the one-line description names every choice',
-      describeSettings(good.settings) === 'speaker · fit · backdrop #1b2027 · labels · enhance strong',
+      describeSettings(good.settings) ===
+        'speaker · fit · backdrop #1b2027 · labels · enhance strong · no captions',
       describeSettings(good.settings));
+    // Captions default to off, and the description says so rather than staying
+    // silent: a report that mentions captions only when they are on cannot be
+    // read as evidence that they were off.
+    check('settings: captions default to off, explicitly',
+      !DEFAULT_RENDER_SETTINGS.captions.enabled &&
+        describeSettings(DEFAULT_RENDER_SETTINGS).includes('no captions'));
+    check('settings: captions on name their size and whether names are shown',
+      describeSettings({
+        ...DEFAULT_RENDER_SETTINGS,
+        captions: { enabled: true, speakerNames: true, size: 'large' },
+      }).includes('captions large with names'));
+    check('settings: captions off is an explicit flag too',
+      renderCommandWithFlags('abc123', DEFAULT_RENDER_SETTINGS).includes('--no-captions'));
+    check('settings: captions on spell out size and names as flags',
+      (() => {
+        const flags = renderCommandWithFlags('abc123', {
+          ...DEFAULT_RENDER_SETTINGS,
+          captions: { enabled: true, speakerNames: false, size: 'small' },
+        });
+        return flags.includes('--captions') &&
+          flags.includes('--caption-size small') &&
+          flags.includes('--no-caption-names');
+      })());
+    check('settings: an unreadable captions field leaves captions OFF',
+      (() => {
+        const parsed = parseRenderSettings({ captions: 'yes please' });
+        return !parsed.settings.captions.enabled && parsed.problems.length === 1;
+      })());
+    check('settings: an unknown caption size defaults without turning captions off',
+      (() => {
+        const parsed = parseRenderSettings({ captions: { enabled: true, size: 'enormous' } });
+        return parsed.settings.captions.enabled &&
+          parsed.settings.captions.size === 'medium' &&
+          parsed.problems.some((problem) => problem.includes('enormous'));
+      })());
   }
 
   console.log(

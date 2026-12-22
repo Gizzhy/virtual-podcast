@@ -42,6 +42,20 @@
  *                          Several times faster; falls back to libx264 with a
  *                          message if the hardware encoder is not usable.
  *
+ *   --captions             burn captions into final.mp4 and write
+ *                          captions.srt/.vtt plus one .srt per person.
+ *                          Transcribed locally with whisper.cpp; off unless
+ *                          asked for, because it is the slow step.
+ *   --no-captions          override a session that has them on
+ *   --caption-size <s>     small | medium | large
+ *   --caption-names        prefix each caption with who said it
+ *   --caption-language <l> ISO code, or auto (default) to detect
+ *   --caption-model <id>   whisper model (default large-v3-turbo-q5_0);
+ *                          install one with npm run captions:model
+ *   --whisper <path>       the whisper-cli binary, if not on PATH
+ *   --bleed-source <who>   a microphone known to have picked up the call;
+ *                          it loses every contested phrase. Repeatable.
+ *                          report.txt names the likely candidates.
  *   --enhance <level>      off | light | strong (default light). Writes
  *                          tracks/<name>.enhanced.wav alongside the raw wav
  *                          and uses it in final.mp4. Raw files are untouched.
@@ -187,6 +201,48 @@ import {
   type SpeechReport,
 } from '../src/lib/render/audio';
 import { slugify } from '../src/lib/ids';
+import {
+  buildCues,
+  captionBand,
+  captionConcatList,
+  captionMetrics,
+  captionTimeline,
+  CAPTION_LIMITS,
+  CAPTION_SIZES,
+  dropRepeatLoops,
+  dropSilentWords,
+  mergeCues,
+  resolveBleed,
+  toSrt,
+  toVtt,
+  type CaptionCue,
+  type CaptionSettings,
+  type CaptionSize,
+  type SpeakerTranscript,
+  type TrackBleedScore,
+} from '../src/lib/render/captions';
+import {
+  crossCorrelate,
+  estimateLagModes,
+  framesBetween,
+  makeEnergyLookup,
+  sampleLags,
+  windowLevelDb,
+  type LagModes,
+  type SpeechEnvelope,
+} from '../src/lib/render/speech-level';
+import { labelPlacement, type LabelBox } from '../src/lib/render/labels';
+import { drawCaptions } from './lib/caption-png';
+import { measureEnvelope, whisperInputArgs } from './lib/energy';
+import {
+  DEFAULT_WHISPER_MODEL,
+  findModel,
+  modelInstalled,
+  modelPath,
+  transcribeTrack,
+  whisperBinary,
+  whisperVersion,
+} from './lib/whisper';
 
 const GREEN = '\u001b[32m';
 const RED = '\u001b[31m';
@@ -214,6 +270,14 @@ interface Options {
   readonly crf: number;
   readonly hardware: boolean;
   readonly enhance: EnhanceLevel;
+  readonly captions: boolean;
+  readonly captionSize: CaptionSize;
+  readonly captionNames: boolean;
+  readonly captionLanguage: string;
+  readonly captionModel: string;
+  readonly whisper: string | null;
+  /** Tracks known to have been picking up the call. They lose every contest. */
+  readonly bleedSources: readonly string[];
   readonly lufs: number;
   readonly maxGain: number;
   readonly layout: TileFit;
@@ -250,6 +314,13 @@ function parseArgs(argv: readonly string[]): Options {
   let crf = 18;
   let hardware = false;
   let enhance: EnhanceLevel = 'light';
+  let captions = false;
+  let captionSize: CaptionSize = 'medium';
+  let captionNames = false;
+  let captionLanguage = 'auto';
+  let captionModel = DEFAULT_WHISPER_MODEL;
+  let whisper: string | null = null;
+  const bleedSources: string[] = [];
   let lufs = DEFAULT_LOUDNESS.i;
   let maxGain: number = SPEECH_GATE.maxGainDb;
   let layout: TileFit = DEFAULT_TILE_FIT;
@@ -311,6 +382,47 @@ function parseArgs(argv: readonly string[]): Options {
         break;
       case '--hw':
         hardware = true;
+        break;
+      case '--captions':
+        captions = true;
+        break;
+      case '--no-captions':
+        captions = false;
+        break;
+      case '--caption-names':
+        captionNames = true;
+        break;
+      case '--no-caption-names':
+        captionNames = false;
+        break;
+      case '--caption-size': {
+        const value = next(index, arg);
+        if (!(CAPTION_SIZES as readonly string[]).includes(value)) {
+          throw new Error(`--caption-size must be one of: ${CAPTION_SIZES.join(', ')}`);
+        }
+        captionSize = value as CaptionSize;
+        index += 1;
+        break;
+      }
+      case '--caption-language':
+        captionLanguage = next(index, arg);
+        index += 1;
+        break;
+      case '--caption-model': {
+        const value = next(index, arg);
+        findModel(value); // throws, listing what is available
+        captionModel = value;
+        index += 1;
+        break;
+      }
+      case '--whisper':
+        whisper = next(index, arg);
+        index += 1;
+        break;
+      case '--bleed-source':
+        // A name or slug; resolved against the participants once they are known.
+        bleedSources.push(next(index, arg));
+        index += 1;
         break;
       case '--enhance': {
         const value = next(index, arg);
@@ -476,8 +588,18 @@ function parseArgs(argv: readonly string[]): Options {
   if (provided.has('labels') && provided.has('no-labels')) {
     throw new Error('--labels and --no-labels contradict each other; pass one of them');
   }
+  if (provided.has('captions') && provided.has('no-captions')) {
+    throw new Error('--captions and --no-captions contradict each other; pass one of them');
+  }
+  if (provided.has('caption-names') && provided.has('no-caption-names')) {
+    throw new Error(
+      '--caption-names and --no-caption-names contradict each other; pass one of them',
+    );
+  }
   if (provided.has('no-background')) provided.add('background');
   if (provided.has('no-labels')) provided.add('labels');
+  if (provided.has('no-captions')) provided.add('captions');
+  if (provided.has('no-caption-names')) provided.add('caption-names');
   if (sampleAtMs !== null && sampleMs === null) {
     throw new Error('--sample-at needs --sample, which says how long the sample should be');
   }
@@ -503,6 +625,13 @@ function parseArgs(argv: readonly string[]): Options {
     crf,
     hardware,
     enhance,
+    captions,
+    captionSize,
+    captionNames,
+    captionLanguage,
+    captionModel,
+    whisper,
+    bleedSources,
     lufs,
     maxGain,
     layout,
@@ -673,6 +802,343 @@ async function drawLabels(
     ),
   );
   return { engine: 'image', images, inset: appearance.inset };
+}
+
+/**
+ * The name labels already placed on the frame, as rectangles.
+ *
+ * Captions are kept clear of these. Recomputed here from the same
+ * `tileRects` + `labelPlacement` the overlay arguments use, rather than being
+ * passed along from drawLabels, so the two can never describe different
+ * frames: if a label moves, the caption band moves with it.
+ */
+function labelBoxesOf(
+  labels: LabelStyle | undefined,
+  tiles: readonly GridTile[],
+  geometry: RenderGeometry,
+  cellPadding: number,
+  fit: TileFit,
+  composition: Composition,
+  focusIndex: number,
+): LabelBox[] {
+  if (labels?.engine !== 'image') return [];
+  const boxes = tileRects(tiles, geometry, cellPadding, fit, { composition, focusIndex });
+  const placed: LabelBox[] = [];
+  boxes.forEach((box, index) => {
+    const image = labels.images[index];
+    if (!image) return;
+    const at = labelPlacement(box, image, labels.inset);
+    placed.push({ x: at.x, y: at.y, width: image.width, height: image.height });
+  });
+  return placed;
+}
+
+export interface CaptionBuild {
+  readonly track: { readonly concatList: string; readonly x: number; readonly y: number };
+  readonly cues: readonly CaptionCue[];
+  readonly files: readonly string[];
+  readonly language: string;
+  readonly transcribedSeconds: number;
+  readonly cachedTracks: number;
+  readonly bleedDropped: number;
+  readonly overlapsResolved: number;
+  readonly loopsDropped: number;
+  readonly silentDropped: number;
+  readonly unsureDropped: number;
+  readonly unresolved: number;
+  readonly scores: readonly TrackBleedScore[];
+  readonly shrunkCues: number;
+}
+
+/**
+ * Transcribe everybody, merge them into one caption track, and write it out.
+ *
+ * Order matters here and is not obvious. Transcription happens per person on
+ * their OWN track, which is what makes attribution free -- there is no speaker
+ * diarisation to get wrong, because each file contains one person by
+ * construction. The price is that each file also contains everybody else,
+ * quietly, through the microphone; so bleed is resolved after transcription
+ * and before cues are built, since a word removed afterwards would leave a
+ * hole in a line that had already been wrapped around it.
+ */
+async function buildCaptions(params: {
+  readonly tiles: readonly GridTile[];
+  readonly participants: readonly { readonly slug: string; readonly displayName: string; readonly participantUid: string }[];
+  readonly outDir: string;
+  readonly geometry: RenderGeometry;
+  readonly settings: CaptionSettings;
+  readonly options: Options;
+  readonly durationMs: number;
+  readonly labelBoxes: readonly LabelBox[];
+  readonly enhanced: boolean;
+}): Promise<CaptionBuild> {
+  const model = findModel(params.options.captionModel);
+  if (!(await modelInstalled(model))) {
+    throw new Error(
+      `The whisper model "${model.id}" is not installed.\n` +
+        `Expected it at ${modelPath(model)} (about ${formatBytes(model.approxBytes)}).\n` +
+        'Install it with:  npm run captions:model -- ' + model.id,
+    );
+  }
+
+  const binary = whisperBinary(params.options.whisper);
+  const version = await whisperVersion(binary);
+  console.log(
+    `${DIM}captions: ${model.id} via ${binary} (${version}), ` +
+      `language ${params.options.captionLanguage}${RESET}`,
+  );
+
+  const workDir = path.join(params.outDir, 'captions');
+  const cacheDir = path.join(params.outDir, 'transcripts');
+  await mkdir(workDir, { recursive: true });
+  await mkdir(cacheDir, { recursive: true });
+
+  const transcripts: SpeakerTranscript[] = [];
+  const envelopes = new Map<string, SpeechEnvelope>();
+  let transcribedSeconds = 0;
+  let cachedTracks = 0;
+  let loopsDropped = 0;
+  let silentDropped = 0;
+  let unsureDropped = 0;
+  let language = params.options.captionLanguage;
+
+  // --bleed-source accepts a name or a slug, like --focus does, because a slug
+  // is not what anybody reads off the report.
+  const declaredBleedSources = new Set<string>();
+  for (const wanted of params.options.bleedSources) {
+    const match = params.participants.find(
+      (person) =>
+        person.slug === wanted ||
+        person.displayName.toLowerCase() === wanted.toLowerCase() ||
+        slugify(person.displayName) === slugify(wanted),
+    );
+    if (!match) {
+      throw new Error(
+        `--bleed-source "${wanted}" matches nobody in this session. ` +
+          `Known: ${params.participants.map((person) => person.slug).join(', ')}`,
+      );
+    }
+    declaredBleedSources.add(match.slug);
+  }
+  if (declaredBleedSources.size > 0) {
+    console.log(
+      `${YELLOW}declared bleed source(s): ${[...declaredBleedSources].join(', ')}` +
+        ` — these lose every contested phrase${RESET}`,
+    );
+  }
+
+  for (const participant of params.participants) {
+    // The enhanced track when there is one: it is the same audio with the
+    // room taken off it, which is easier to transcribe as well as to listen
+    // to. The raw track is the fallback when --enhance off was asked for.
+    const source = path.join(
+      params.outDir,
+      'tracks',
+      params.enhanced ? `${participant.slug}.enhanced.wav` : `${participant.slug}.wav`,
+    );
+    const prepared = path.join(workDir, `${participant.slug}.16k.wav`);
+    await runFfmpeg(whisperInputArgs(source, prepared), {
+      label: `preparing ${participant.slug} for transcription`,
+      verbose: params.options.verbose,
+    });
+
+    // Measured on the RAW track, not the enhanced one. The enhanced tracks
+    // have each been normalised to -16 LUFS, which is precisely the
+    // information needed here destroyed: after normalisation the levels say
+    // what the normaliser did. 10 ms frames because these are cross-correlated
+    // to find a call latency measured in tens of milliseconds.
+    const rawWav = path.join(params.outDir, 'tracks', `${participant.slug}.wav`);
+    const envelope = await measureEnvelope(rawWav, 10);
+    envelopes.set(participant.slug, envelope);
+
+    process.stdout.write(`${DIM}transcribing ${participant.slug}${RESET}\n`);
+    const started = Date.now();
+    const result = await transcribeTrack({
+      wav: prepared,
+      trackId: participant.slug,
+      model,
+      language: params.options.captionLanguage,
+      binary,
+      cacheDir,
+      onLog: params.options.verbose ? (line) => console.log(`${DIM}  ${line}${RESET}`) : undefined,
+    });
+    if (result.cached) cachedTracks += 1;
+    else transcribedSeconds += (Date.now() - started) / 1000;
+    if (result.language !== 'unknown') language = result.language;
+
+    const cleaned = dropRepeatLoops(result.words);
+    loopsDropped += cleaned.dropped;
+    console.log(
+      `${DIM}  ${participant.slug}: ${cleaned.words.length} words` +
+        `${result.cached ? ' (cached)' : ''}` +
+        `${cleaned.dropped > 0 ? `, dropped ${cleaned.dropped} looped` : ''}` +
+        `, speech level ${envelope.medianSpeechDb.toFixed(1)} dBFS${RESET}`,
+    );
+
+    transcripts.push({
+      participantUid: participant.participantUid,
+      slug: participant.slug,
+      displayName: participant.displayName,
+      language: result.language,
+      words: cleaned.words,
+    });
+  }
+
+  // Pairwise lag modes, measured once per pair over the whole session. This is
+  // the signal that decides attribution; see estimateLagModes for why one lag
+  // measurement cannot and two can.
+  const modeCache = new Map<string, LagModes | null>();
+  const pairKey = (a: string, b: string): string => `${a}|${b}`;
+  for (let x = 0; x < transcripts.length; x += 1) {
+    for (let y = x + 1; y < transcripts.length; y += 1) {
+      const a = transcripts[x]?.slug;
+      const b = transcripts[y]?.slug;
+      const envA = a ? envelopes.get(a) : undefined;
+      const envB = b ? envelopes.get(b) : undefined;
+      if (!a || !b || !envA || !envB) continue;
+      const samples = sampleLags(envA, envB);
+      const modes = estimateLagModes(samples.map((entry) => entry.lagMs));
+      modeCache.set(pairKey(a, b), modes);
+      console.log(
+        `${DIM}  lag ${a} vs ${b}: ${samples.length} correlated window(s)` +
+          (modes
+            ? `, modes ${Math.round(modes.sourceFirstMs)}ms / ${Math.round(modes.sourceSecondMs)}ms` +
+              ` (separation ${Math.round(modes.separationMs)}ms)`
+            : ', no usable separation — timing cannot decide for this pair') +
+          `${RESET}`,
+      );
+    }
+  }
+
+  const evidence = {
+    lagFor: (a: string, b: string, startMs: number, endMs: number) => {
+      const envA = envelopes.get(a);
+      const envB = envelopes.get(b);
+      if (!envA || !envB) return null;
+      return crossCorrelate(
+        framesBetween(envA, startMs, endMs),
+        framesBetween(envB, startMs, endMs),
+        600,
+        envA.frameMs,
+      );
+    },
+    modesFor: (a: string, b: string) => modeCache.get(pairKey(a, b)) ?? null,
+    rawLevelDb: (slug: string, startMs: number, endMs: number) => {
+      const envelope = envelopes.get(slug);
+      return envelope ? windowLevelDb(envelope, startMs, endMs) : null;
+    },
+    speechLevelDb: (slug: string) => envelopes.get(slug)?.medianSpeechDb ?? null,
+    bleedSources: declaredBleedSources,
+  };
+
+  // Hallucinations first: a word invented over silence is nobody's speech, and
+  // letting it reach the bleed stage invites it to be matched against a real
+  // word on another track and used as evidence about who was talking.
+  const cleanedTranscripts = transcripts.map((speaker) => {
+    const filtered = dropSilentWords(speaker, evidence);
+    if (filtered.droppedSilent > 0 || filtered.droppedUnsure > 0) {
+      console.log(
+        `${DIM}  ${speaker.slug}: dropped ${filtered.droppedSilent} word(s) in its own silence` +
+          `${filtered.droppedUnsure > 0 ? `, ${filtered.droppedUnsure} low-confidence` : ''}${RESET}`,
+      );
+    }
+    silentDropped += filtered.droppedSilent;
+    unsureDropped += filtered.droppedUnsure;
+    return { ...speaker, words: filtered.words };
+  });
+
+  const energy = makeEnergyLookup(envelopes);
+  const deduped = resolveBleed(cleanedTranscripts, evidence);
+  for (const drop of deduped.dropped) {
+    console.log(
+      `${DIM}  bleed: "${drop.text.slice(0, 48)}" at ${formatMs(drop.startMs)} ` +
+        `→ ${drop.keptSlug}, not ${drop.slug} [${drop.reason}: ${drop.detail}]${RESET}`,
+    );
+  }
+  for (const open of deduped.unresolved) {
+    console.log(
+      `${YELLOW}  no clear owner: "${open.text.slice(0, 48)}" at ${formatMs(open.startMs)} ` +
+        `(${open.slugs.join(' / ')}) — ${open.why}${RESET}`,
+    );
+  }
+
+  const perSpeaker = deduped.speakers.map((speaker) => buildCues(speaker, CAPTION_LIMITS));
+  const merged = mergeCues(perSpeaker, energy, CAPTION_LIMITS);
+
+  const metrics = captionMetrics(params.geometry, params.settings.size);
+  const band = captionBand(
+    params.geometry,
+    metrics,
+    CAPTION_LIMITS.maxLines,
+    params.labelBoxes,
+  );
+
+  const drawn = await drawCaptions(merged.cues, {
+    directory: workDir,
+    band,
+    metrics,
+    speakerNames: params.settings.speakerNames,
+  });
+
+  const entries = captionTimeline(
+    merged.cues,
+    drawn.paths,
+    drawn.transparentPath,
+    params.durationMs,
+  );
+  const concatList = path.join(workDir, 'captions.txt');
+  await writeFile(concatList, captionConcatList(entries), 'utf8');
+
+  // The sidecar files, which are the point of the feature as much as the
+  // burned-in version: one of each for the session, one .srt per person so a
+  // single speaker can be dropped onto their own clip in an editor.
+  const files: string[] = [];
+  const subtitleOptions = { speakerNames: params.settings.speakerNames };
+  const srtPath = path.join(params.outDir, 'captions.srt');
+  const vttPath = path.join(params.outDir, 'captions.vtt');
+  await writeFile(srtPath, toSrt(merged.cues, subtitleOptions), 'utf8');
+  await writeFile(vttPath, toVtt(merged.cues, subtitleOptions), 'utf8');
+  files.push(srtPath, vttPath);
+
+  for (const [index, speaker] of deduped.speakers.entries()) {
+    const cues = perSpeaker[index] ?? [];
+    const perPath = path.join(params.outDir, 'captions', `${speaker.slug}.srt`);
+    await writeFile(perPath, toSrt(cues, { speakerNames: false }), 'utf8');
+    files.push(perPath);
+  }
+
+  console.log(
+    `${GREEN}captions: ${merged.cues.length} cue(s)${RESET} ${DIM}` +
+      `${deduped.dropped.length} bleed run(s) reattributed, ` +
+      `${deduped.unresolved.length} settled without direct evidence, ` +
+      `${merged.resolutions.length} overlap(s) resolved, band at y=${band.y}${RESET}`,
+  );
+  for (const score of deduped.scores) {
+    if (!score.likelyNoHeadphones) continue;
+    console.log(
+      `${YELLOW}  ${score.slug} likely was NOT wearing headphones${RESET} ${DIM}` +
+        `(${(score.bleedShare * 100).toFixed(1)}% of its words belonged to someone else, ` +
+        `judged the copy ${score.timesCopy}× vs source ${score.timesSource}×). ` +
+        `--bleed-source ${score.slug} makes that decisive.${RESET}`,
+    );
+  }
+
+  return {
+    track: { concatList, x: band.x, y: band.y },
+    cues: merged.cues,
+    files,
+    language,
+    transcribedSeconds,
+    cachedTracks,
+    bleedDropped: deduped.dropped.length,
+    overlapsResolved: merged.resolutions.length,
+    loopsDropped,
+    silentDropped,
+    unsureDropped,
+    unresolved: deduped.unresolved.length,
+    scores: deduped.scores,
+    shrunkCues: drawn.shrunk,
+  };
 }
 
 /**
@@ -1211,6 +1677,7 @@ function buildReport(
   sources: ReadonlyMap<string, { readonly r2Key: string; readonly sha256: string }> = new Map(),
   clipping: ReadonlyMap<string, ClipSummary> = new Map(),
   settings: RenderSettings | null = null,
+  captions: CaptionBuild | null = null,
 ): string {
   const lines: string[] = [];
   lines.push(`Session ${plan.sessionId}`);
@@ -1235,6 +1702,49 @@ function buildReport(
           )
         : plan.participants[0];
       lines.push(`Large tile: ${focused?.displayName ?? 'the first person'}`);
+    }
+  }
+  if (captions) {
+    lines.push(
+      `Captions: ${captions.cues.length} cues, language ${captions.language}` +
+        `, ${captions.cachedTracks} track(s) from cache`,
+    );
+    // Written down because these are judgements the render made on your behalf
+    // and will not make the same way next time if the audio changes.
+    lines.push(
+      `  removed ${captions.bleedDropped} bleed run(s), ` +
+        `${captions.unresolved} of them settled by track record or by who had it first, ` +
+        `resolved ${captions.overlapsResolved} overlap(s)`,
+    );
+    lines.push(
+      `  dropped ${captions.loopsDropped} looped word(s), ` +
+        `${captions.silentDropped} word(s) in a track's own silence, ` +
+        `${captions.unsureDropped} low-confidence` +
+        (captions.shrunkCues > 0 ? `; shrank ${captions.shrunkCues} cue(s) to fit` : ''),
+    );
+    lines.push('');
+    // Per track, because "whose microphone was hearing the call" is the
+    // question behind every caption that ends up on the wrong person, and it
+    // is a fact about the room that no amount of arithmetic can settle on its
+    // own. Printed whether or not anything was dropped.
+    lines.push('Microphones');
+    for (const score of captions.scores) {
+      lines.push(
+        `  ${score.slug}  ${score.words} words, ` +
+          `${score.wordsLostToBleed} reattributed (${(score.bleedShare * 100).toFixed(1)}%), ` +
+          `judged the copy ${score.timesCopy}× and the source ${score.timesSource}×` +
+          (score.peakCorrelation !== null
+            ? `, peak correlation with another track ${score.peakCorrelation.toFixed(2)}`
+            : ', never correlated with another track') +
+          (score.wordsInSilence > 0 ? `, ${score.wordsInSilence} word(s) in its own silence` : ''),
+      );
+      if (score.likelyNoHeadphones) {
+        lines.push(
+          `    LIKELY NOT WEARING HEADPHONES — this microphone picked up the call. ` +
+            `Re-render with --bleed-source ${score.slug} to hand every contested ` +
+            `phrase to whoever else was speaking.`,
+        );
+      }
     }
   }
   lines.push('');
@@ -1416,6 +1926,19 @@ function effectiveSettings(
         // ever produce, since it only exists on this machine.
         : { kind: 'file', path: options.background };
 
+  // Captions are three flags over one stored object, so they cannot go
+  // through `pick`: typing only --caption-size must change the size and leave
+  // the saved on/off alone, and typing only --captions must turn them on at
+  // the saved size.
+  const captionFlags = ['captions', 'caption-size', 'caption-names'];
+  const captions: CaptionSettings = {
+    enabled: options.provided.has('captions') ? options.captions : base.captions.enabled,
+    speakerNames: options.provided.has('caption-names')
+      ? options.captionNames
+      : base.captions.speakerNames,
+    size: options.provided.has('caption-size') ? options.captionSize : base.captions.size,
+  };
+
   const settings: RenderSettings = {
     composition: pick('composition', 'compose', options.composition),
     fit: pick('fit', 'layout', options.layout),
@@ -1427,8 +1950,10 @@ function effectiveSettings(
     // --focus names a person, who has to be matched against this session's
     // participants; that happens once the timeline is built.
     focusParticipantUid: base.focusParticipantUid,
+    captions,
   };
   sources.set('focusParticipantUid', origin);
+  sources.set('captions', captionFlags.some((flag) => options.provided.has(flag)) ? 'flag' : origin);
 
   return { settings, sources };
 }
@@ -1604,6 +2129,13 @@ async function main(): Promise<void> {
     console.log(
       `${GREEN}--enhance ${settings.enhance}${RESET} ${DIM}${denoiseNote}, ` +
         `loudness ${options.lufs} LUFS${RESET}`,
+    );
+  }
+  if (settings.captions.enabled) {
+    console.log(
+      `${GREEN}--captions ${settings.captions.size}${RESET} ${DIM}` +
+        `${settings.captions.speakerNames ? 'with speaker names' : 'no speaker names'}, ` +
+        `${options.captionModel}, language ${options.captionLanguage}${RESET}`,
     );
   }
   const labelSetup = settings.labels
@@ -1832,6 +2364,8 @@ async function main(): Promise<void> {
     written.push(output.mp4, output.wav);
   }
 
+  let captionBuild: CaptionBuild | null = null;
+
   // Enhanced audio, written beside the raw wavs and never over them.
   const enhancedWavs: string[] = [];
   const enhancement = new Map<string, EnhanceResult>();
@@ -1942,6 +2476,29 @@ async function main(): Promise<void> {
       ? await drawLabels(labelSetup, rendered, geometry, style, options.outDir)
       : undefined;
 
+    if (composed.captions.enabled) {
+      captionBuild = await buildCaptions({
+        tiles: rendered,
+        participants: renderable,
+        outDir: options.outDir,
+        geometry,
+        settings: composed.captions,
+        options,
+        durationMs: plan.durationMs,
+        labelBoxes: labelBoxesOf(
+          labels,
+          rendered,
+          geometry,
+          style?.cellPadding ?? 0,
+          composed.fit,
+          composed.composition,
+          focusIndex,
+        ),
+        enhanced: enhancedWavs.length > 0,
+      });
+      written.push(...captionBuild.files);
+    }
+
     written.push(
       await renderGrid(rendered, options.outDir, geometry, plan.durationMs, options.verbose, {
         style,
@@ -1952,6 +2509,7 @@ async function main(): Promise<void> {
         focusIndex,
         audioFiles: enhancedWavs.length > 0 ? enhancedWavs : undefined,
         mixStages,
+        captions: captionBuild?.track,
       }),
     );
   }
@@ -1984,7 +2542,7 @@ async function main(): Promise<void> {
 
   const report = buildReport(
     plan, timeline.originServer, written, sizes, canvases, sample, enhancement, sources, clipping,
-    composed);
+    composed, captionBuild);
   await writeFile(reportPath, `${report}\n`, 'utf8');
   console.log(`\n${report}`);
   console.log(`\n${GREEN}Done.${RESET} Report written to ${reportPath}`);

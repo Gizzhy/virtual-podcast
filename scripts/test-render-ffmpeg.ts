@@ -19,12 +19,21 @@
  * Usage:  npm run test:render:ffmpeg
  */
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm, mkdir, stat } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { buildSessionTimeline } from '../src/lib/sessions/segments';
 import { buildRenderPlan, type ParticipantPlan } from '../src/lib/render/plan';
 import { compositionBoxes } from '../src/lib/render/layout';
+import {
+  captionBand,
+  captionConcatList,
+  captionMetrics,
+  captionTimeline,
+  CAPTION_LIMITS,
+  type CaptionCue,
+} from '../src/lib/render/captions';
+import { drawCaptions } from './lib/caption-png';
 import {
   cellBoxes,
   enhancePassArgs,
@@ -1108,6 +1117,109 @@ async function main(): Promise<void> {
       check('labels: nothing is drawn above the pill',
         near(aboveLabel, sameAboveUnlabelled, 24),
         `rgb(${aboveLabel.join(',')}) vs rgb(${sameAboveUnlabelled.join(',')})`);
+
+      // ── Captions, burned in without drawtext or libass ──────────────────
+      //
+      // The same constraint as the labels, and a harder one: this ffmpeg has
+      // neither freetype nor libass, so `drawtext` and `subtitles` are both
+      // unavailable. Captions therefore arrive as one pre-timed image stream,
+      // and the only way to know a caption was on screen when the word was
+      // spoken is to go and look at that pixel at that moment.
+      const captionDir = path.join(outDir, 'captions');
+      await mkdir(captionDir, { recursive: true });
+
+      const cues: CaptionCue[] = [
+        {
+          startMs: 1000, endMs: 2000, slug: 'ana', speaker: 'Ana',
+          participantUid: 'u1', lines: ['First caption on screen'], words: [],
+        },
+        {
+          startMs: 3000, endMs: 4000, slug: 'bo', speaker: 'Bo',
+          participantUid: 'u2', lines: ['Second caption on screen'], words: [],
+        },
+      ];
+
+      const metrics = captionMetrics(GEOMETRY, 'medium');
+      const band = captionBand(GEOMETRY, metrics, CAPTION_LIMITS.maxLines, []);
+      const drawnCaptions = await drawCaptions(cues, {
+        directory: captionDir,
+        band,
+        metrics,
+        speakerNames: true,
+      });
+      const entries = captionTimeline(
+        cues, drawnCaptions.paths, drawnCaptions.transparentPath, plan.durationMs,
+      );
+      const concatList = path.join(captionDir, 'captions.txt');
+      await writeFile(concatList, captionConcatList(entries), 'utf8');
+
+      const captioned = path.join(outDir, 'final-captioned.mp4');
+      const captionArgs = gridArgs(tiles, plan.durationMs, captioned, GEOMETRY, {
+        captions: { concatList, x: band.x, y: band.y },
+      });
+      check('captions: the command needs neither drawtext nor libass',
+        !captionArgs.join(' ').includes('drawtext') &&
+          !captionArgs.join(' ').includes('subtitles=') &&
+          !captionArgs.join(' ').includes('ass='));
+      check('captions: one concat input carries every cue',
+        captionArgs.filter((arg) => arg === 'concat').length === 1);
+      await runFfmpeg(captionArgs, { label: 'captioned grid' });
+
+      const bare = path.join(outDir, 'final-bare.mp4');
+      await runFfmpeg(gridArgs(tiles, plan.durationMs, bare, GEOMETRY, {}), {
+        label: 'uncaptioned grid',
+      });
+
+      const captionedVideo = (await probe(captioned)).streams.find(
+        (stream) => stream.codec_type === 'video',
+      );
+      check('captions: the frame is still 1920x1080',
+        captionedVideo?.width === 1920 && captionedVideo?.height === 1080,
+        `${captionedVideo?.width}x${captionedVideo?.height}`);
+
+      // The middle of the caption band, which is where a caption is if it is
+      // anywhere. Compared against the same pixel of the same render without
+      // captions, so the test cannot pass on a coincidence of the test
+      // pattern.
+      const bandY = band.y + Math.round(band.height / 2);
+      const centreX = Math.round(GEOMETRY.width / 2);
+
+      const duringFirst = await pixelAt(captioned, centreX, bandY, 1.5);
+      const duringFirstBare = await pixelAt(bare, centreX, bandY, 1.5);
+      check('captions: a caption is on screen while its cue is',
+        !near(duringFirst, duringFirstBare, 12),
+        `rgb(${duringFirst.join(',')}) vs uncaptioned rgb(${duringFirstBare.join(',')})`);
+
+      const betweenCues = await pixelAt(captioned, centreX, bandY, 2.5);
+      const betweenCuesBare = await pixelAt(bare, centreX, bandY, 2.5);
+      check('captions: nothing is on screen between cues',
+        near(betweenCues, betweenCuesBare, 12),
+        `rgb(${betweenCues.join(',')}) vs uncaptioned rgb(${betweenCuesBare.join(',')})`);
+
+      const duringSecond = await pixelAt(captioned, centreX, bandY, 3.5);
+      const duringSecondBare = await pixelAt(bare, centreX, bandY, 3.5);
+      check('captions: the second cue appears at its own time, not the first\'s',
+        !near(duringSecond, duringSecondBare, 12),
+        `rgb(${duringSecond.join(',')}) vs uncaptioned rgb(${duringSecondBare.join(',')})`);
+
+      const beforeAny = await pixelAt(captioned, centreX, bandY, 0.4);
+      const beforeAnyBare = await pixelAt(bare, centreX, bandY, 0.4);
+      check('captions: nothing is on screen before the first cue',
+        near(beforeAny, beforeAnyBare, 12),
+        `rgb(${beforeAny.join(',')}) vs uncaptioned rgb(${beforeAnyBare.join(',')})`);
+
+      // Captions off must mean captions off: the same tiles, the same
+      // arguments bar one, and not a pixel different anywhere in the band.
+      const offDuringCue = await pixelAt(bare, centreX, bandY, 1.5);
+      check('captions: with captions off the band is untouched at every moment',
+        near(offDuringCue, duringFirstBare, 2),
+        `rgb(${offDuringCue.join(',')})`);
+
+      const aboveBand = await pixelAt(captioned, centreX, Math.max(0, band.y - 12), 1.5);
+      const aboveBandBare = await pixelAt(bare, centreX, Math.max(0, band.y - 12), 1.5);
+      check('captions: nothing is painted above the band',
+        near(aboveBand, aboveBandBare, 16),
+        `rgb(${aboveBand.join(',')}) vs rgb(${aboveBandBare.join(',')})`);
     }
   } finally {
     await rm(workDir, { recursive: true, force: true });

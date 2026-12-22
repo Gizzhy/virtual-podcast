@@ -1,5 +1,11 @@
 import { isEnhanceLevel, type EnhanceLevel } from './audio';
 import {
+  CAPTION_SIZES,
+  DEFAULT_CAPTION_SETTINGS,
+  type CaptionSettings,
+  type CaptionSize,
+} from './captions';
+import {
   isComposition,
   isTileFit,
   DEFAULT_COMPOSITION,
@@ -123,6 +129,8 @@ export interface RenderSettings {
   readonly backdrop: Backdrop;
   readonly labels: boolean;
   readonly enhance: EnhanceLevel;
+  /** On-screen captions. Off unless asked for: transcription is not free. */
+  readonly captions: CaptionSettings;
   /** Gap between a tile and the edge of its cell, in pixels at 1080p. */
   readonly cellPadding: number;
   readonly cornerRadius: number;
@@ -135,6 +143,7 @@ export const DEFAULT_RENDER_SETTINGS: RenderSettings = {
   backdrop: { kind: 'none' },
   labels: false,
   enhance: 'light',
+  captions: DEFAULT_CAPTION_SETTINGS,
   cellPadding: 24,
   cornerRadius: 24,
 };
@@ -262,6 +271,8 @@ export function parseRenderSettings(value: unknown): ParsedRenderSettings {
     else problems.push(`labels "${String(record.labels)}" is not true or false; leaving them off`);
   }
 
+  const captions = parseCaptions(record.captions, problems);
+
   let focusParticipantUid = DEFAULT_RENDER_SETTINGS.focusParticipantUid;
   if (record.focusParticipantUid !== undefined && record.focusParticipantUid !== null) {
     if (typeof record.focusParticipantUid === 'string' && record.focusParticipantUid.length > 0) {
@@ -279,6 +290,7 @@ export function parseRenderSettings(value: unknown): ParsedRenderSettings {
       backdrop: parseBackdrop(record.backdrop, problems),
       labels,
       enhance,
+      captions,
       cellPadding: parsePixels(
         record.cellPadding,
         DEFAULT_RENDER_SETTINGS.cellPadding,
@@ -353,6 +365,48 @@ export function describeBackdrop(backdrop: Backdrop): string {
   }
 }
 
+/**
+ * Read the caption settings off a stored document.
+ *
+ * Lenient like everything else here: each field defaults on its own and says
+ * what it could not read, because a render must not stop over a caption size
+ * it does not recognise. The one thing it will not do is turn captions ON for
+ * a document it cannot understand — an unreadable captions field leaves them
+ * off, since the cost of guessing wrong in that direction is a transcription
+ * run nobody asked for.
+ */
+function parseCaptions(value: unknown, problems: string[]): CaptionSettings {
+  if (value === undefined || value === null) return DEFAULT_CAPTION_SETTINGS;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    problems.push('captions is not an object; leaving captions off');
+    return DEFAULT_CAPTION_SETTINGS;
+  }
+  const record = value as Record<string, unknown>;
+
+  let enabled = DEFAULT_CAPTION_SETTINGS.enabled;
+  if (record.enabled !== undefined) {
+    if (typeof record.enabled === 'boolean') enabled = record.enabled;
+    else problems.push(`captions.enabled "${String(record.enabled)}" is not true or false; leaving captions off`);
+  }
+
+  let speakerNames = DEFAULT_CAPTION_SETTINGS.speakerNames;
+  if (record.speakerNames !== undefined) {
+    if (typeof record.speakerNames === 'boolean') speakerNames = record.speakerNames;
+    else problems.push(`captions.speakerNames "${String(record.speakerNames)}" is not true or false; hiding names`);
+  }
+
+  let size = DEFAULT_CAPTION_SETTINGS.size;
+  if (record.size !== undefined) {
+    if (typeof record.size === 'string' && (CAPTION_SIZES as readonly string[]).includes(record.size)) {
+      size = record.size as CaptionSize;
+    } else {
+      problems.push(`captions.size "${String(record.size)}" is not ${CAPTION_SIZES.join(', ')}; using medium`);
+    }
+  }
+
+  return { enabled, speakerNames, size };
+}
+
 /** One line describing the whole lot, for the console and the report. */
 export function describeSettings(settings: RenderSettings): string {
   return [
@@ -361,6 +415,9 @@ export function describeSettings(settings: RenderSettings): string {
     `backdrop ${describeBackdrop(settings.backdrop)}`,
     settings.labels ? 'labels' : 'no labels',
     `enhance ${settings.enhance}`,
+    settings.captions.enabled
+      ? `captions ${settings.captions.size}${settings.captions.speakerNames ? ' with names' : ''}`
+      : 'no captions',
   ].join(' · ');
 }
 
@@ -395,6 +452,12 @@ export function renderCommandWithFlags(
   flags.push('--layout', settings.fit);
   flags.push('--enhance', settings.enhance);
   flags.push(settings.labels ? '--labels' : '--no-labels');
+  flags.push(settings.captions.enabled ? '--captions' : '--no-captions');
+  if (settings.captions.enabled) {
+    flags.push('--caption-size', settings.captions.size);
+    if (settings.captions.speakerNames) flags.push('--caption-names');
+    else flags.push('--no-caption-names');
+  }
 
   switch (settings.backdrop.kind) {
     case 'none':

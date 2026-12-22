@@ -14,6 +14,7 @@ import {
 } from '@/lib/firebase/schema';
 import { buildSessionTimeline } from '@/lib/sessions/segments';
 import { ENHANCE_LEVELS, type EnhanceLevel } from '@/lib/render/audio';
+import { CAPTION_SIZES, type CaptionSize } from '@/lib/render/captions';
 import { COMPOSITIONS, type Composition, type TileFit } from '@/lib/render/layout';
 import {
   describeSettings,
@@ -560,6 +561,92 @@ export function SessionSettingsClient({ sessionId }: { sessionId: string }) {
                 ))}
               </Select>
             </Field>
+          </Panel>
+
+          <Panel className="space-y-4">
+            <h2 className="text-sm font-semibold text-white">Captions</h2>
+            <label className="flex items-start gap-3 text-sm text-ink-200">
+              <input
+                type="checkbox"
+                checked={settings.captions.enabled}
+                onChange={(event) =>
+                  update({ captions: { ...settings.captions, enabled: event.target.checked } })
+                }
+                className="mt-1 accent-accent"
+              />
+              <span>
+                Burn captions into final.mp4
+                <span className="block text-xs text-ink-400">
+                  Each person&rsquo;s own track is transcribed separately on your Mac with
+                  whisper.cpp, so every caption is attributed to whoever actually said it. Also
+                  writes captions.srt and captions.vtt, plus one .srt per person for CapCut or
+                  DaVinci.
+                </span>
+              </span>
+            </label>
+
+            {settings.captions.enabled && (
+              <>
+                <label className="flex items-start gap-3 text-sm text-ink-200">
+                  <input
+                    type="checkbox"
+                    checked={settings.captions.speakerNames}
+                    onChange={(event) =>
+                      update({
+                        captions: { ...settings.captions, speakerNames: event.target.checked },
+                      })
+                    }
+                    className="mt-1 accent-accent"
+                  />
+                  <span>
+                    Show the speaker&rsquo;s name
+                    <span className="block text-xs text-ink-400">
+                      Prefixes each caption with who is talking, on screen and in the .srt.
+                    </span>
+                  </span>
+                </label>
+
+                <Field
+                  label="Caption size"
+                  hint="A fraction of the frame height, so it reads the same at 720p and 1080p."
+                >
+                  <Select
+                    value={settings.captions.size}
+                    onChange={(event) =>
+                      update({
+                        captions: {
+                          ...settings.captions,
+                          size: event.target.value as CaptionSize,
+                        },
+                      })
+                    }
+                  >
+                    {CAPTION_SIZES.map((size) => (
+                      <option key={size} value={size}>
+                        {size === 'small'
+                          ? 'Small'
+                          : size === 'medium'
+                            ? 'Medium — the default'
+                            : 'Large'}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+
+                <Notice tone="info" title="The first render with captions is the slow one">
+                  <p>
+                    Transcription runs locally — no API, nothing leaves your machine — and a
+                    four-person half-hour is two hours of audio to get through. Expect ten to
+                    fifteen minutes the first time. Transcripts are cached against the audio, so
+                    re-rendering the same session is free.
+                  </p>
+                  <p className="pt-1 text-xs opacity-80">
+                    Needs a model installed once:{' '}
+                    <code className="font-mono">npm run captions:model</code>
+                  </p>
+                </Notice>
+              </>
+            )}
           </Panel>
 
           <div className="flex flex-wrap items-center gap-2">
