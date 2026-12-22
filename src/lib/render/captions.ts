@@ -254,6 +254,27 @@ export interface CaptionCue {
   readonly words: readonly TranscriptWord[];
 }
 
+/**
+ * The shortest this cue may be shown without lying about it or being
+ * unreadable: as long as its own words take to say, and never under the
+ * readability minimum.
+ *
+ * Both halves are load-bearing. The minimum alone let thirteen words be shown
+ * for 570 ms on a real session, because 570 ms cleared the constant; the word
+ * span alone would let a single 180 ms word flash past. This is the contract
+ * every emitted cue keeps, and `scripts/test-captions.ts` asserts it over the
+ * whole merged timeline rather than on one example.
+ */
+export function requiredDurationMs(
+  cue: CaptionCue,
+  limits: CaptionLimits = CAPTION_LIMITS,
+): number {
+  const first = cue.words[0];
+  const last = cue.words[cue.words.length - 1];
+  const spoken = first && last ? Math.max(0, last.endMs - first.startMs) : 0;
+  return Math.max(spoken, limits.minDurationMs);
+}
+
 /** Does this word end a sentence? A cue break there reads better than mid-clause. */
 function endsSentence(text: string): boolean {
   return /[.!?]["')\]]?$/.test(text);
@@ -1073,7 +1094,11 @@ export function dropSilentWords(
 export interface OverlapResolution {
   readonly slug: string;
   readonly startMs: number;
-  readonly action: 'trimmed' | 'dropped';
+  /**
+   * Always 'dropped'. A cue cannot be shortened to make room without going
+   * under `requiredDurationMs`, so giving way means going entirely.
+   */
+  readonly action: 'dropped';
   readonly againstSlug: string;
 }
 
@@ -1081,11 +1106,21 @@ export interface OverlapResolution {
  * Merge every speaker's cues into one caption track.
  *
  * Two cues cannot share the band: it holds two lines, and stacking a second
- * speaker underneath would make it four. So overlaps are resolved rather than
- * displayed — the louder speaker keeps their full cue and the other is trimmed
- * clear of it, or dropped if trimming would leave it on screen too briefly to
- * read. With no level information the earlier cue yields, which at least keeps
- * the person who started the sentence readable.
+ * speaker underneath would make it four. So an overlap is resolved by one cue
+ * going entirely, and that is not a shortcut — it follows from
+ * `requiredDurationMs`. A cue already lasts exactly as long as its words take
+ * to say, so there is no slack in either one to shorten: any trim at all puts
+ * it under its own floor. Shortening used to be allowed, against a flat 450 ms
+ * constant, and on a real session it put thirteen words on screen for 570 ms
+ * because a one-word "hello" overlapped the sentence and was louder across the
+ * overlap. Both cues were then unreadable instead of one.
+ *
+ * The band goes to the cue carrying more speech, and to the louder speaker when
+ * they carry the same. More speech first, because a lone word overlapping a
+ * sentence is nearly always a fragment of that same sentence that the bleed
+ * matcher could not pair, and because the alternative takes more words off the
+ * screen. Nothing is lost from the transcript either way: captions.srt and the
+ * per-person .srt keep every word, and the drop is counted in report.txt.
  */
 export function mergeCues(
   cueLists: readonly (readonly CaptionCue[])[],
@@ -1111,54 +1146,42 @@ export function mergeCues(
     const overlapEnd = Math.min(previous.endMs, cue.endMs);
     const previousDb = energy?.(previous.slug, overlapStart, overlapEnd) ?? null;
     const currentDb = energy?.(cue.slug, overlapStart, overlapEnd) ?? null;
-    const laterWins =
+    const louderIsLater =
       previousDb !== null && currentDb !== null ? currentDb > previousDb : true;
 
+    const laterWins =
+      cue.words.length !== previous.words.length
+        ? cue.words.length > previous.words.length
+        : louderIsLater;
+
     if (laterWins) {
-      // Pull the earlier cue back to where the later one starts.
-      const trimmed = { ...previous, endMs: cue.startMs };
-      if (trimmed.endMs - trimmed.startMs >= limits.minDurationMs / 2) {
-        cues[cues.length - 1] = trimmed;
-        resolutions.push({
-          slug: previous.slug,
-          startMs: previous.startMs,
-          action: 'trimmed',
-          againstSlug: cue.slug,
-        });
-      } else {
-        cues.pop();
-        resolutions.push({
-          slug: previous.slug,
-          startMs: previous.startMs,
-          action: 'dropped',
-          againstSlug: cue.slug,
-        });
-      }
+      cues.pop();
+      resolutions.push({
+        slug: previous.slug,
+        startMs: previous.startMs,
+        action: 'dropped',
+        againstSlug: cue.slug,
+      });
       cues.push(cue);
       continue;
     }
 
-    // The earlier cue is louder: push this one clear of it.
-    const startMs = previous.endMs;
-    if (cue.endMs - startMs >= limits.minDurationMs / 2) {
-      cues.push({ ...cue, startMs });
-      resolutions.push({
-        slug: cue.slug,
-        startMs: cue.startMs,
-        action: 'trimmed',
-        againstSlug: previous.slug,
-      });
-    } else {
-      resolutions.push({
-        slug: cue.slug,
-        startMs: cue.startMs,
-        action: 'dropped',
-        againstSlug: previous.slug,
-      });
-    }
+    resolutions.push({
+      slug: cue.slug,
+      startMs: cue.startMs,
+      action: 'dropped',
+      againstSlug: previous.slug,
+    });
   }
 
-  return { cues, resolutions };
+  // Hold the brief ones again, now that the timeline is final.
+  //
+  // extendShortCues already ran per speaker, but its ceiling was that speaker's
+  // OWN next cue, and a drop above can take that neighbour away — leaving a cue
+  // short while the screen time it was denied is now spare. On a real session
+  // that left eight cues under the minimum and one of 1 ms. Re-running it here
+  // is the same rule applied to the timeline that will actually be burned in.
+  return { cues: extendShortCues(cues, limits), resolutions };
 }
 
 // --- subtitle files -------------------------------------------------------------

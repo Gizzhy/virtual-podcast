@@ -26,6 +26,7 @@ import {
   formatSrtTime,
   formatVttTime,
   mergeCues,
+  requiredDurationMs,
   normaliseWord,
   resolveBleed,
   toSrt,
@@ -323,6 +324,148 @@ check(
     merged.cues.map((c) => `${c.slug} ${c.startMs}-${c.endMs}`).join(' '),
   );
   check('and the collision is reported rather than hidden', merged.resolutions.length > 0);
+}
+
+// --- a cue is never shorter than its own words ------------------------------------
+
+{
+  // The regression, from session p8dm79qmw4x7my7m6s37. Thirteen words spanning
+  // 3.25s were put on screen for 570ms, because a single louder "hello"
+  // overlapped the sentence and the trim floor was a flat 450ms constant.
+  const sentence = buildCues(
+    speaker('gideon-akinlotan', [
+      ['hi', 190, 400], ['hello', 400, 700], ['everybody', 700, 1100],
+      ['so', 1100, 1300], ['nice', 1300, 1600], ['to', 1600, 1750],
+      ['have', 1750, 1950], ['you', 1950, 2100], ['here', 2100, 2400],
+      ['good', 2400, 2700], ['morning', 2700, 3050], ['good', 3050, 3250],
+      ['afternoon', 3250, 3440],
+    ]),
+  );
+  const fragment = buildCues(speaker('okongooooo', [['hello', 760, 3170]]));
+  // The fragment is louder over the overlap, exactly as it was in the session.
+  const merged = mergeCues([sentence, fragment], (slug) =>
+    slug === 'okongooooo' ? -29 : -45,
+  );
+  const kept = merged.cues.find((cue) => cue.slug === 'gideon-akinlotan');
+  check(
+    'regression: a sentence is not cut to 570ms by a louder one-word fragment',
+    kept !== undefined && kept.endMs - kept.startMs >= 3440 - 190,
+    merged.cues.map((c) => `${c.slug} ${c.startMs}-${c.endMs}`).join(' '),
+  );
+  check(
+    'regression: and the fragment gives way, since it carries less speech',
+    merged.cues.length === 1 &&
+      merged.resolutions.some((r) => r.slug === 'okongooooo' && r.action === 'dropped'),
+    JSON.stringify(merged.resolutions),
+  );
+}
+
+{
+  const cue = buildCues(speaker('ana', [['one', 1000, 1200], ['two', 1200, 4000]]))[0];
+  check(
+    'a cue must last at least as long as its words take to say',
+    cue !== undefined && requiredDurationMs(cue) === 3000,
+    JSON.stringify(cue),
+  );
+  const brief = buildCues(speaker('ana', [['yes', 1000, 1180]]))[0];
+  check(
+    'and a word too quick to read is held for the readability minimum instead',
+    brief !== undefined && requiredDurationMs(brief) === CAPTION_LIMITS.minDurationMs,
+    JSON.stringify(brief),
+  );
+}
+
+{
+  // The invariant over a whole timeline rather than one example: three people
+  // talking across each other, every cue checked.
+  const ana = buildCues(
+    speaker('ana', [
+      ['so', 0, 300], ['the', 300, 600], ['thing', 600, 1400], ['is', 1400, 1600],
+      ['this', 1600, 2900], ['and', 4000, 4200], ['also', 4200, 5200],
+    ]),
+  );
+  const bo = buildCues(
+    speaker('bo', [
+      ['wait', 500, 700], ['no', 2800, 3000], ['hold', 3000, 3400],
+      ['on', 3400, 4600], ['really', 6000, 6900],
+    ]),
+  );
+  const cy = buildCues(
+    speaker('cy', [['yeah', 1500, 1700], ['exactly', 2000, 2200], ['right', 4500, 4700]]),
+  );
+  const levels: Record<string, number> = { ana: -20, bo: -24, cy: -18 };
+  const merged = mergeCues([ana, bo, cy], (slug) => levels[slug] ?? null);
+
+  const tooShort = merged.cues.filter(
+    (cue) => cue.endMs - cue.startMs < requiredDurationMs(cue),
+  );
+  check(
+    'every cue on the merged timeline lasts at least as long as its words',
+    tooShort.length === 0,
+    tooShort.map((c) => `${c.slug} ${c.startMs}-${c.endMs} needs ${requiredDurationMs(c)}`).join(' '),
+  );
+  // The readability minimum, with the one exception that cannot be designed
+  // away: a cue flushed at a full stop can be followed immediately by the next
+  // one, and holding it longer would delay a caption rather than lengthen this
+  // one. Such a cue runs right up to its successor, which is the most screen
+  // time that exists to give it. Anything else is a violation.
+  const unreadable = merged.cues.filter((cue, index) => {
+    if (cue.endMs - cue.startMs >= CAPTION_LIMITS.minDurationMs) return false;
+    const next = merged.cues[index + 1];
+    return next === undefined || cue.endMs < next.startMs;
+  });
+  check(
+    'and no cue is under the readability minimum while screen time went spare',
+    unreadable.length === 0,
+    unreadable.map((c) => `${c.slug} ${c.startMs}-${c.endMs}`).join(' '),
+  );
+  check(
+    'and the timeline is still strictly non-overlapping',
+    merged.cues.every(
+      (cue, index) => index === 0 || (merged.cues[index - 1]?.endMs ?? 0) <= cue.startMs,
+    ),
+    merged.cues.map((c) => `${c.slug} ${c.startMs}-${c.endMs}`).join(' '),
+  );
+  check(
+    'and every overlap is resolved by one cue going, never by squeezing one',
+    merged.resolutions.length > 0 &&
+      merged.resolutions.every((resolution) => resolution.action === 'dropped'),
+    JSON.stringify(merged.resolutions),
+  );
+  check(
+    'and the band goes to the cue carrying more speech, not merely the louder one',
+    // cy is the loudest track here, but interjects single words across ana's
+    // sentences, so ana keeps the band.
+    merged.cues.filter((cue) => cue.slug === 'ana').length >= 2,
+    merged.cues.map((c) => `${c.slug} ${c.startMs}-${c.endMs}`).join(' '),
+  );
+}
+
+{
+  // A cue held short for a neighbour that is then dropped must get the freed
+  // screen time back. Found on the real session: eight cues under the minimum
+  // and one lasting 1 ms, because the per-speaker extension ran before the
+  // merge and its ceiling disappeared underneath it.
+  const ana = buildCues(speaker('ana', [['so.', 0, 200], ['right.', 300, 500]]));
+  const bo = buildCues(
+    speaker('bo', [
+      ['actually', 350, 900], ['hold', 900, 1400], ['on', 1400, 1900],
+      ['a', 1900, 2100], ['second', 2100, 4000],
+    ]),
+  );
+  const merged = mergeCues([ana, bo], () => null);
+  const first = merged.cues[0];
+  const next = merged.cues[1];
+  check(
+    "a cue reclaims time freed by its neighbour's removal",
+    first !== undefined && next !== undefined && first.endMs === next.startMs,
+    merged.cues.map((c) => `${c.slug} ${c.startMs}-${c.endMs}`).join(' '),
+  );
+  check(
+    'and it is held for as long as there is screen time to hold it',
+    first !== undefined && first.endMs - first.startMs > 200,
+    merged.cues.map((c) => `${c.slug} ${c.startMs}-${c.endMs}`).join(' '),
+  );
 }
 
 // --- mic bleed -----------------------------------------------------------------
