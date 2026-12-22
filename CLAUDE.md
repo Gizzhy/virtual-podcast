@@ -187,7 +187,9 @@ whisper.cpp (Metal) runs over the enhanced mono wav per participant, so there
 is no diarisation to get wrong — each file contains one person by
 construction. Word timing comes from `-ml 1 --split-on-word`, which emits one
 word per *segment*, plus `-dtw`; the token arrays in `--output-json-full`
-carry the same thing in a shape that moves between releases. The per-person
+carry the same thing in a shape that moves between releases. The prompt is
+part of the cache key, so changing `STYLE_PROMPT` re-transcribes instead of
+quietly serving the old text. The per-person
 tracks already begin at session t=0 (a leading `gap` piece pads them), so
 Whisper's timestamps are session-relative with no arithmetic. Transcripts
 cache on a hash of the audio actually fed to Whisper, so a re-render is free
@@ -270,12 +272,50 @@ room. Reading is lenient, the route that writes is strict, exactly as with
 render settings. Transcripts are cached, so correcting a name costs a re-encode
 and no transcription at all.
 
-**Captions are placed above the name labels, not merely at the bottom.** A
-centred caption and a bottom-left label occupy the same pixels in a two-up
-grid, so `captionBand` lifts the strip above the highest label box, recomputed
-from the same `tileRects` + `labelPlacement` the overlay arguments use. Two
-cues never share the band: it holds two lines, and stacking a second speaker
-would make it four, so simultaneous speech is resolved by level and reported.
+**Captions are placed by the LAYOUT, not by the frame.** "Bottom of the
+frame, above the name labels" sounds right and is not: a label sits at the
+bottom of the *picture*, and under `fit` the picture stops short of the frame,
+so on a real session three 16:9 tiles in a row letterboxed to 640×360 and the
+captions landed across the middle of three faces with 360 px of empty backdrop
+below them. `captionBand` now takes the `tileRects` as well, and
+`--caption-position auto` (the default, also on the settings page) puts the
+strip in the free backdrop under the tiles, vertically centred with a safe
+margin, falling back to the frame bottom — 6.7% in, inside the broadcast safe
+area — when `fill` leaves none. `bottom` and `top` are overrides. The settings
+page draws the band from the same call, because where a caption lands is the
+one thing about captions a still frame can honestly answer, and it was
+answered wrongly for a whole render before anybody could see it. Two cues
+never share the band: it holds two lines, and stacking a second speaker would
+make it four, so simultaneous speech is resolved by level and reported.
+
+**A cue breaks where a reader would pause.** Running out of characters is not
+a phrase boundary, and treating it as one put "do you think making it in 70s
+and now in 2026 or for i" on screen — three words whose whole job is to
+introduce what comes next, and then nothing. A forced break is walked back by
+`breakIndexFor` to the last full stop, else comma, else silence of 300 ms or
+more, and never past halfway, because a two-word cue reads worse than a
+clumsy one. With nothing to break on it sheds trailing words that cannot end a
+line, from a closed list — "yes", "no" and "right" are short and are complete
+utterances, so shortness is not the test. Nothing is dropped either way: the
+remainder opens the next cue.
+
+**Every speaker reads the same way, because whisper will not.** Sentence case
+and punctuation are a STYLE whisper settles into while decoding the FIRST
+window, and every later window is conditioned on the text of the one before
+it — so that first decision propagates through the whole file. On
+`p8dm79qmw4x7my7m6s37` two tracks came back ~17% capitalised and ~18%
+punctuated and the third came back 0.0% and 0.0%: the same conversation, one
+speaker in lower case with no full stops anywhere. The same audio decoded from
+ten minutes in was punctuated, which rules out the microphone, the model and
+the speaker and leaves the first window. Fixed at the source — `STYLE_PROMPT`
+seeds the decode with a few lines of ordinary punctuated speech, carried to
+every window with `--carry-initial-prompt`. It says nothing about the subject
+on purpose: a prompt describing the content biases the words, and this one is
+only allowed to bias the typography. `normaliseTranscriptStyle` is the
+backstop for what the prompt cannot reach (a transcript cached before it, a
+different model), detecting the two shares and giving sentence case and
+terminal full stops from the silences; it leaves a non-Latin script alone,
+where a full stop is the wrong mark.
 
 ## Render pipeline
 
@@ -314,7 +354,7 @@ clock, ~13× less CPU).
   `captions.srt`, `captions.vtt` and one `.srt` per person. Off by default:
   it is the slow step (a four-person half-hour is two hours of audio, ~10–15
   min on Metal the first time, near zero after). `--caption-size s|m|l`,
-  `--caption-names`, `--caption-language` (auto-detects), `--caption-model`,
+  `--caption-position auto|bottom|top`, `--caption-names`, `--caption-language` (auto-detects), `--caption-model`,
   `--whisper <path>`. Needs `npm run captions:model` once. Each run publishes
   its cue list to `/sessions/<id>/settings` for correction, and applies any
   correction saved there — `--bleed-source <slug>` settles attribution for a
@@ -346,8 +386,8 @@ which only matters for `--labels-engine drawtext`.
 
 ```
 npm run dev          npm run build         npm run lint      npm run typecheck
-npm test             # 860 offline assertions, no network, no ffmpeg
-npm run test:all     # adds test:render:ffmpeg (92, real encodes + pixel probes)
+npm test             # 908 offline assertions, no network, no ffmpeg
+npm run test:all     # adds test:render:ffmpeg (95, real encodes + pixel probes)
 npm run check:r2     # exercises real multipart upload incl. a must-fail case
 npm run render -- <sessionId> --hw   # reads the session's saved settings
 npm run cleanup:sessions -- --keep <sessionId> --dry-run   # always dry-run first

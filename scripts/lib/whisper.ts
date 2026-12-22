@@ -77,6 +77,32 @@ export const VAD_MODEL: WhisperModel = {
   note: 'voice activity detection, skips silence',
 };
 
+/**
+ * The text whisper is told it has just transcribed, before it hears anything.
+ *
+ * Sentence case and punctuation are not something whisper does or does not do:
+ * they are a STYLE it settles into while decoding the first window, and since
+ * every later window is conditioned on the text of the one before it, that
+ * first decision propagates through the whole file. On a real three-person
+ * session two tracks came back ~17% capitalised and ~18% punctuated and the
+ * third came back 0.0% and 0.0% — the same conversation, one speaker in lower
+ * case with no full stops anywhere. The same audio decoded from ten minutes in
+ * was punctuated, which is what rules out the microphone, the model and the
+ * speaker, and leaves the first window.
+ *
+ * So the decode is seeded with a few lines of ordinary punctuated speech. It
+ * says nothing about the subject on purpose: a prompt that describes the
+ * CONTENT ("a podcast about...") biases the words, and this one is only
+ * allowed to bias the typography. `--carry-initial-prompt` repeats it at every
+ * window, so a long track cannot drift back out of the style halfway through.
+ *
+ * Verified on the track that failed: with this, "hi hello everybody so nice to
+ * have you here" became "Hi, hello everybody. So nice to have you here." and
+ * the track that was already punctuated was unchanged.
+ */
+export const STYLE_PROMPT =
+  "Okay, so here's the thing. Well, I think it's like that, you know? Yes, exactly.";
+
 export function findModel(id: string): WhisperModel {
   const found = WHISPER_MODELS.find((entry) => entry.id === id);
   if (!found) {
@@ -180,6 +206,8 @@ export interface TranscriptionRequest {
   readonly threads?: number;
   /** Path to the Silero VAD model, when it is installed. */
   readonly vadModel?: string | null;
+  /** Seeds the decode's punctuation style. See STYLE_PROMPT. */
+  readonly stylePrompt?: string | null;
   readonly onLog?: (line: string) => void;
 }
 
@@ -212,6 +240,7 @@ export async function cacheKeyFor(request: {
   readonly model: WhisperModel;
   readonly language: string;
   readonly vadModel?: string | null;
+  readonly stylePrompt?: string | null;
 }): Promise<string> {
   const audio = await sha256(request.wav);
   // The VAD marker is appended only when VAD is ON, so that turning it on
@@ -220,8 +249,14 @@ export async function cacheKeyFor(request: {
   // already the default, and a word that arrives without a confidence figure
   // degrades to "cannot tell", which is handled everywhere it is read.
   const vad = request.vadModel ? '|vad:on' : '';
+  // The prompt changes the transcript, so it has to change the key — and it is
+  // hashed rather than embedded so that editing a comma in STYLE_PROMPT cannot
+  // quietly leave every session reading the old transcript back.
+  const prompt = request.stylePrompt
+    ? `|p:${createHash('sha256').update(request.stylePrompt).digest('hex').slice(0, 12)}`
+    : '';
   return createHash('sha256')
-    .update(`${CACHE_VERSION}|${audio}|${request.model.id}|${request.language}${vad}`)
+    .update(`${CACHE_VERSION}|${audio}|${request.model.id}|${request.language}${vad}${prompt}`)
     .digest('hex')
     .slice(0, 32);
 }
@@ -271,6 +306,13 @@ export async function transcribeTrack(
   // Token probabilities ride along in the full JSON, and they are what lets a
   // word Whisper was unsure of be left out rather than captioned.
   args.push('-ojf');
+
+  // Seed the style, and keep seeding it: without --carry-initial-prompt the
+  // prompt only reaches the first window and a half-hour track is free to
+  // drift back out of sentence case somewhere in the middle.
+  if (request.stylePrompt) {
+    args.push('--prompt', request.stylePrompt, '--carry-initial-prompt');
+  }
 
   // Voice activity detection when the model is there. Not required, because
   // demanding a second download to caption anything would be a poor trade, but

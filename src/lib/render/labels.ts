@@ -105,6 +105,20 @@ export function labelPlacement(tile: LabelBox, image: LabelImage, inset: number)
 }
 
 /**
+ * How tall a label will be, within a pixel or two, before the font is loaded.
+ *
+ * The render measures the real font box (see scripts/lib/label-png.ts) and
+ * every label in one render is the same height, because the height comes from
+ * the FONT's line box rather than from the string. The browser has neither the
+ * font nor the canvas at the point the preview needs this, and the preview
+ * only needs it to know where the caption band must sit — a vertical offset
+ * that is wrong by a pixel is not a preview that misleads anybody.
+ */
+export function estimatedLabelHeight(appearance: LabelAppearance): number {
+  return Math.ceil(appearance.fontSize * 1.2) + appearance.paddingY * 2;
+}
+
+/**
  * The widest a label may be: most of the tile, never all of it.
  *
  * A pill that reached the far edge would look like a bug rather than a label,

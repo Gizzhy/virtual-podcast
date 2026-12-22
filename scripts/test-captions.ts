@@ -13,6 +13,8 @@
  * Usage:  npm run test:captions
  */
 import {
+  bandIntersects,
+  breakIndexFor,
   buildCues,
   captionBand,
   captionConcatList,
@@ -25,9 +27,12 @@ import {
   findBleedRuns,
   formatSrtTime,
   formatVttTime,
+  isDanglingWord,
   mergeCues,
+  normaliseTranscriptStyle,
   requiredDurationMs,
   normaliseWord,
+  transcriptStyle,
   resolveBleed,
   toSrt,
   toVtt,
@@ -37,6 +42,7 @@ import {
   type SpeakerTranscript,
   type TranscriptWord,
 } from '../src/lib/render/captions';
+import { tileRects } from '../src/lib/render/layout';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -193,6 +199,236 @@ check(
     return (cues[0]?.endMs ?? 0) <= (cues[1]?.startMs ?? 0);
   })(),
 );
+
+// --- where a cue breaks when it runs out of room ----------------------------
+
+{
+  check('a conjunction cannot end a line', isDanglingWord('or') && isDanglingWord('for'));
+  check('nor a bare pronoun', isDanglingWord('i') && isDanglingWord('we'));
+  check(
+    'but a complete utterance can, however short',
+    !isDanglingWord('yes') && !isDanglingWord('no') && !isDanglingWord('right'),
+  );
+  check('and so can a word with a comma on it', !isDanglingWord('and,') && !isDanglingWord('so.'));
+
+  const words = (list: readonly [string, number, number][]): TranscriptWord[] =>
+    list.map(([text, startMs, endMs]) => ({ text, startMs, endMs }));
+
+  check(
+    'a full stop is the best break there is',
+    breakIndexFor(
+      words([
+        ['one', 0, 200], ['two.', 200, 400], ['three', 400, 600], ['four', 600, 800],
+      ]),
+    ) === 2,
+  );
+  check(
+    'a comma will do when there is no full stop',
+    breakIndexFor(
+      words([
+        ['one', 0, 200], ['two,', 200, 400], ['three', 400, 600], ['four', 600, 800],
+      ]),
+    ) === 2,
+  );
+  check(
+    'and failing both, a pause between two words',
+    breakIndexFor(
+      words([
+        ['one', 0, 200], ['two', 200, 400], ['three', 800, 1000], ['four', 1000, 1200],
+      ]),
+    ) === 2,
+    'a 400 ms gap after "two"',
+  );
+  check(
+    'a pause shorter than softBreakMs is not a break',
+    breakIndexFor(
+      words([
+        ['one', 0, 200], ['two', 200, 400], ['three', 500, 700], ['four', 700, 900],
+      ]),
+    ) === 4,
+  );
+  check(
+    'never back past halfway, however good the break looks',
+    breakIndexFor(
+      words([
+        ['one.', 0, 200], ['two', 200, 400], ['three', 400, 600], ['four', 600, 800],
+        ['five', 800, 1000], ['six', 1000, 1200],
+      ]),
+    ) >= 3,
+  );
+  check(
+    'a lone word is emitted even if it dangles: shedding it would emit nothing',
+    breakIndexFor(words([['and', 0, 200]])) === 1,
+    'measured on a real session: one cue in 513, where whisper timed a single '
+      + 'word across seven seconds and the duration cap closed the cue around it',
+  );
+  check(
+    'with nothing to break on, trailing dangling words are pushed to the next cue',
+    breakIndexFor(
+      words([
+        ['now', 0, 200], ['in', 200, 400], ['2026', 400, 600],
+        ['or', 600, 700], ['for', 700, 800], ['i', 800, 900],
+      ]),
+    ) === 3,
+    'the three words that ended the real cue are held back',
+  );
+}
+
+{
+  // The line the session actually produced:
+  //   "do you think making it in 70s and now in 2026 or for i"
+  // Three words whose only job is to introduce what comes next, and then the
+  // cue ended. No pauses and no punctuation anywhere in it, which is the hard
+  // case: the break can only be decided by what the words ARE.
+  const text =
+    'do you think making it in 70s and now in 2026 or for i dont want to mention the boomers really'.split(' ');
+  const spoken = speaker(
+    'gideon',
+    text.map((word, index): [string, number, number] => [
+      word,
+      1000 + index * 300,
+      1000 + index * 300 + 260,
+    ]),
+  );
+  const cues = buildCues(spoken);
+
+  check(
+    'no cue ends on a word that leaves the phrase hanging',
+    cues.every((cue) => {
+      const last = cue.words[cue.words.length - 1];
+      return !last || !isDanglingWord(last.text);
+    }),
+    cues.map((cue) => cue.lines.join(' / ')).join('  |  '),
+  );
+  check(
+    'and in particular not on "or for i"',
+    !cues.some((cue) => /\b(or|for|i)$/.test(cue.lines.join(' '))),
+  );
+  check(
+    'every word still reaches a cue — breaking differently must not lose any',
+    cues.flatMap((cue) => cue.words.map((word) => word.text)).join(' ') === text.join(' '),
+  );
+  check(
+    'cues stay in order and never overlap',
+    cues.every((cue, index) => index === 0 || (cues[index - 1]?.endMs ?? 0) <= cue.startMs),
+  );
+  check(
+    'and each still fits the band',
+    cues.every((cue) => cue.lines.length <= CAPTION_LIMITS.maxLines),
+  );
+}
+
+{
+  // A pause mid-phrase is a better break than running out of characters.
+  // Twelve words that will not fit in two lines, with a 350 ms breath after
+  // the sixth: a breath, not a stop, so gapBreakMs does not end the cue and
+  // the break is placed by phrasing or not at all.
+  const before = ['Rendering', 'several', 'camera', 'tracks', 'together', 'properly'];
+  const after = ['takes', 'considerably', 'longer', 'than', 'anybody', 'expects'];
+  const withBreath: [string, number, number][] = [];
+  let at = 1000;
+  for (const word of before) {
+    withBreath.push([word, at, at + 260]);
+    at += 300;
+  }
+  at += 350;
+  for (const word of after) {
+    withBreath.push([word, at, at + 260]);
+    at += 300;
+  }
+  const cues = buildCues(speaker('ana', withBreath));
+  check(
+    'a cue broken for room ends at the breath',
+    cues.length === 2 && cues[0]?.words[cues[0].words.length - 1]?.text === 'properly',
+    cues.map((cue) => cue.lines.join(' / ')).join('  |  '),
+  );
+  check(
+    'and the next cue picks up at the word after it',
+    cues[1]?.words[0]?.text === 'takes',
+  );
+  check(
+    'no words are lost to the break',
+    cues.flatMap((cue) => cue.words.map((word) => word.text)).join(' ') ===
+      [...before, ...after].join(' '),
+  );
+}
+
+// --- every speaker reads the same way ---------------------------------------
+
+{
+  const punctuated = [
+    { text: 'Hi,', startMs: 0, endMs: 200 },
+    { text: 'hello', startMs: 200, endMs: 400 },
+    { text: 'everybody.', startMs: 400, endMs: 800 },
+  ];
+  const bare = [
+    { text: 'hi', startMs: 0, endMs: 200 },
+    { text: 'hello', startMs: 200, endMs: 400 },
+    { text: 'everybody', startMs: 400, endMs: 800 },
+  ];
+  check('a punctuated track reads as formatted', transcriptStyle(punctuated).formatted);
+  check('and a bare one does not', !transcriptStyle(bare).formatted);
+  check(
+    'the measured session is the threshold: 0% versus 17%',
+    !transcriptStyle(
+      Array.from({ length: 100 }, (_, i) => ({ text: `word${i}`, startMs: i * 100, endMs: i * 100 + 90 })),
+    ).formatted &&
+      transcriptStyle(
+        Array.from({ length: 100 }, (_, i) => ({
+          text: i % 6 === 0 ? `Word${i},` : `word${i}`,
+          startMs: i * 100,
+          endMs: i * 100 + 90,
+        })),
+      ).formatted,
+  );
+
+  const fixed = normaliseTranscriptStyle({
+    participantUid: 'u1',
+    slug: 'gideon',
+    displayName: 'Gideon',
+    language: 'en',
+    words: [
+      { text: 'hi', startMs: 0, endMs: 200 },
+      { text: 'hello', startMs: 200, endMs: 400 },
+      { text: 'everybody', startMs: 400, endMs: 800 },
+      // A 1.2 s silence: a sentence ended here and another began.
+      { text: 'i', startMs: 2000, endMs: 2150 },
+      { text: 'think', startMs: 2150, endMs: 2500 },
+      { text: 'so', startMs: 2500, endMs: 2700 },
+    ],
+  });
+  const said = fixed.speaker.words.map((word) => word.text);
+  check('a sentence gets a capital', said[0] === 'Hi', said.join(' '));
+  check('a silence ends the sentence before it', said[2] === 'everybody.', said.join(' '));
+  check('and starts the next one with a capital', said[3] === 'I', said.join(' '));
+  check('"I" is capitalised wherever it is', said[3] === 'I');
+  check('the last word ends the last sentence', said[5] === 'so.', said.join(' '));
+  check('and the timings are untouched', fixed.speaker.words[3]?.startMs === 2000);
+
+  const already = normaliseTranscriptStyle({
+    participantUid: 'u2',
+    slug: 'okongo',
+    displayName: 'Okongo',
+    language: 'en',
+    words: punctuated,
+  });
+  check('a track that came back formatted is left alone', already.changed === 0);
+
+  const japanese = normaliseTranscriptStyle({
+    participantUid: 'u3',
+    slug: 'kenji',
+    displayName: 'Kenji',
+    language: 'ja',
+    words: [
+      { text: 'こんにちは', startMs: 0, endMs: 400 },
+      { text: 'みなさん', startMs: 400, endMs: 900 },
+    ],
+  });
+  check(
+    'a non-Latin script is left alone: a full stop is the wrong mark there',
+    japanese.changed === 0,
+  );
+}
 
 // --- timing, measured off the burn-in timeline ------------------------------
 
@@ -944,13 +1180,13 @@ check('negative times are clamped rather than printed', formatSrtTime(-20) === '
 
 {
   const metrics = captionMetrics(DEFAULT_GEOMETRY, 'medium');
-  const bare = captionBand(DEFAULT_GEOMETRY, metrics, 2, []);
+  const bare = captionBand(DEFAULT_GEOMETRY, metrics, 2, {});
   check('with no labels the band sits near the bottom of the frame', bare.y + bare.height === DEFAULT_GEOMETRY.height - metrics.bottomInset);
   check('the band spans the full width, as the concat stream requires', bare.width === DEFAULT_GEOMETRY.width && bare.x === 0);
 
   // A label pill at the bottom of a full-height tile, as labelPlacement puts it.
   const labels = [{ x: 20, y: 1000, width: 240, height: 60 }];
-  const lifted = captionBand(DEFAULT_GEOMETRY, metrics, 2, labels);
+  const lifted = captionBand(DEFAULT_GEOMETRY, metrics, 2, { labelBoxes: labels });
   check(
     'a name label pushes the captions above it',
     lifted.y + lifted.height <= 1000,
@@ -959,20 +1195,131 @@ check('negative times are clamped rather than printed', formatSrtTime(-20) === '
   check('and the band is never taller or shorter for having moved', lifted.height === bare.height);
   check(
     'the lowest label is the one that matters',
-    captionBand(DEFAULT_GEOMETRY, metrics, 2, [
-      { x: 0, y: 1000, width: 10, height: 10 },
-      { x: 0, y: 500, width: 10, height: 10 },
-    ]).y + lifted.height <= 500,
+    captionBand(DEFAULT_GEOMETRY, metrics, 2, {
+      labelBoxes: [
+        { x: 0, y: 1000, width: 10, height: 10 },
+        { x: 0, y: 500, width: 10, height: 10 },
+      ],
+    }).y + lifted.height <= 500,
   );
   check(
     'a band that cannot fit is clamped into the frame rather than placed off it',
     (() => {
-      const tiny = captionBand({ width: 320, height: 180 }, captionMetrics({ width: 320, height: 180 }, 'large'), 2, [
-        { x: 0, y: 0, width: 10, height: 10 },
-      ]);
+      const tiny = captionBand({ width: 320, height: 180 }, captionMetrics({ width: 320, height: 180 }, 'large'), 2, {
+        labelBoxes: [{ x: 0, y: 0, width: 10, height: 10 }],
+      });
       return tiny.y >= 0 && tiny.y + tiny.height <= 180;
     })(),
   );
+}
+
+// --- geometry: captions must not sit on a FACE ------------------------------------
+
+{
+  // The session that reported this: three people, `fit`, a backdrop. Three
+  // 16:9 tiles in a row across a 16:9 frame letterbox to 640x360 each, so the
+  // pictures stop two thirds of the way down and the bottom third of the frame
+  // is backdrop with nothing in it.
+  const three = [
+    { width: 1280, height: 720 },
+    { width: 1280, height: 720 },
+    { width: 1280, height: 720 },
+  ];
+  const metrics = captionMetrics(DEFAULT_GEOMETRY, 'medium');
+  const fitted = tileRects(three, DEFAULT_GEOMETRY, 24, 'fit');
+  const filled = tileRects(three, DEFAULT_GEOMETRY, 24, 'fill');
+  const labelsFor = (rects: readonly { x: number; y: number; width: number; height: number }[]) =>
+    rects.map((rect) => ({ x: rect.x + 20, y: rect.y + rect.height - 80, width: 240, height: 60 }));
+
+  const auto = captionBand(DEFAULT_GEOMETRY, metrics, 2, {
+    position: 'auto',
+    tileBoxes: fitted,
+    labelBoxes: labelsFor(fitted),
+  });
+  check(
+    'fit + three tiles in a row: the band is clear of every tile',
+    !bandIntersects(auto, fitted),
+    `band ${auto.y}..${auto.y + auto.height}, tiles end at ${Math.max(...fitted.map((r) => r.y + r.height))}`,
+  );
+  check('and it is placed in the free backdrop below them', auto.placement === 'below the tiles');
+  check(
+    'with a margin, not pressed against the picture',
+    auto.y >= Math.max(...fitted.map((rect) => rect.y + rect.height)) + metrics.safeMargin,
+  );
+  check(
+    'and inside the frame, not pressed against the bottom edge either',
+    auto.y + auto.height <= DEFAULT_GEOMETRY.height - metrics.safeMargin,
+  );
+  check(
+    'this is the bug: the old rule put it over the faces',
+    (() => {
+      const old = captionBand(DEFAULT_GEOMETRY, metrics, 2, {
+        position: 'bottom',
+        labelBoxes: labelsFor(fitted),
+      });
+      return bandIntersects(old, fitted) && !bandIntersects(auto, fitted);
+    })(),
+  );
+
+  const fill = captionBand(DEFAULT_GEOMETRY, metrics, 2, {
+    position: 'auto',
+    tileBoxes: filled,
+    labelBoxes: labelsFor(filled),
+  });
+  check(
+    'fill leaves no free space, so auto falls back to the bottom',
+    fill.placement === 'bottom',
+  );
+  check(
+    'and it still sits above the name labels there',
+    fill.y + fill.height <= Math.min(...labelsFor(filled).map((box) => box.y)),
+  );
+  check(
+    'the frame margin is inside the 6-8% a broadcast safe area allows',
+    (() => {
+      const share = metrics.bottomInset / DEFAULT_GEOMETRY.height;
+      return share >= 0.06 && share <= 0.08;
+    })(),
+    `${((metrics.bottomInset / DEFAULT_GEOMETRY.height) * 100).toFixed(1)}%`,
+  );
+
+  // The two overrides do what they say whatever the layout is.
+  const forcedBottom = captionBand(DEFAULT_GEOMETRY, metrics, 2, {
+    position: 'bottom',
+    tileBoxes: fitted,
+  });
+  check(
+    'bottom is bottom even when there is free space below the tiles',
+    forcedBottom.placement === 'bottom' &&
+      forcedBottom.y + forcedBottom.height === DEFAULT_GEOMETRY.height - metrics.bottomInset,
+    `band bottom ${forcedBottom.y + forcedBottom.height}`,
+  );
+  const top = captionBand(DEFAULT_GEOMETRY, metrics, 2, { position: 'top', tileBoxes: fitted });
+  check('top uses the free backdrop above the tiles', top.placement === 'above the tiles');
+  check('and is clear of every tile as well', !bandIntersects(top, fitted));
+  check(
+    'top over a full-bleed layout sits at the frame margin and says so',
+    (() => {
+      const over = captionBand(DEFAULT_GEOMETRY, metrics, 2, { position: 'top', tileBoxes: filled });
+      return over.placement === 'top' && over.y === metrics.bottomInset;
+    })(),
+  );
+  check(
+    'knowing nothing about the layout, auto is the old bottom placement',
+    captionBand(DEFAULT_GEOMETRY, metrics, 2, {}).placement === 'bottom',
+  );
+
+  // Two people, fit: 960x540 tiles centred, so there is free space above AND
+  // below. Auto takes the one below, which is where a viewer looks for them.
+  const two = tileRects(
+    [{ width: 1280, height: 720 }, { width: 1280, height: 720 }],
+    DEFAULT_GEOMETRY,
+    24,
+    'fit',
+  );
+  const pair = captionBand(DEFAULT_GEOMETRY, metrics, 2, { position: 'auto', tileBoxes: two });
+  check('two tiles under fit: below the tiles, not above them', pair.placement === 'below the tiles');
+  check('and clear of them', !bandIntersects(pair, two));
 }
 
 {

@@ -48,6 +48,7 @@
  *                          asked for, because it is the slow step.
  *   --no-captions          override a session that has them on
  *   --caption-size <s>     small | medium | large
+ *   --caption-position <p> auto | bottom | top (auto uses the free backdrop)
  *   --caption-names        prefix each caption with who said it
  *   --caption-language <l> ISO code, or auto (default) to detect
  *   --caption-model <id>   whisper model (default large-v3-turbo-q5_0);
@@ -183,6 +184,7 @@ import {
   type ParticipantOutputs,
   type RenderGeometry,
 } from '../src/lib/render/commands';
+import type { CellBox } from '../src/lib/render/layout';
 import {
   describeSettings,
   findPreset,
@@ -212,20 +214,25 @@ import {
 } from '../src/lib/render/audio';
 import { slugify } from '../src/lib/ids';
 import {
+  bandIntersects,
   buildCues,
   captionBand,
   captionConcatList,
   captionMetrics,
   captionTimeline,
   CAPTION_LIMITS,
+  CAPTION_POSITIONS,
   CAPTION_SIZES,
   dropRepeatLoops,
   dropSilentWords,
+  isCaptionPosition,
   mergeCues,
+  normaliseTranscriptStyle,
   resolveBleed,
   toSrt,
   toVtt,
   type CaptionCue,
+  type CaptionPosition,
   type CaptionSettings,
   type CaptionSize,
   type SpeakerTranscript,
@@ -249,6 +256,7 @@ import {
   findModel,
   modelInstalled,
   modelPath,
+  STYLE_PROMPT,
   transcribeTrack,
   whisperBinary,
   whisperVersion,
@@ -282,6 +290,7 @@ interface Options {
   readonly enhance: EnhanceLevel;
   readonly captions: boolean;
   readonly captionSize: CaptionSize;
+  readonly captionPosition: CaptionPosition;
   readonly captionNames: boolean;
   readonly captionLanguage: string;
   readonly captionModel: string;
@@ -326,6 +335,7 @@ function parseArgs(argv: readonly string[]): Options {
   let enhance: EnhanceLevel = 'light';
   let captions = false;
   let captionSize: CaptionSize = 'medium';
+  let captionPosition: CaptionPosition = 'auto';
   let captionNames = false;
   let captionLanguage = 'auto';
   let captionModel = DEFAULT_WHISPER_MODEL;
@@ -405,6 +415,15 @@ function parseArgs(argv: readonly string[]): Options {
       case '--no-caption-names':
         captionNames = false;
         break;
+      case '--caption-position': {
+        const value = next(index, arg);
+        if (!isCaptionPosition(value)) {
+          throw new Error(`--caption-position must be one of: ${CAPTION_POSITIONS.join(', ')}`);
+        }
+        captionPosition = value;
+        index += 1;
+        break;
+      }
       case '--caption-size': {
         const value = next(index, arg);
         if (!(CAPTION_SIZES as readonly string[]).includes(value)) {
@@ -637,6 +656,7 @@ function parseArgs(argv: readonly string[]): Options {
     enhance,
     captions,
     captionSize,
+    captionPosition,
     captionNames,
     captionLanguage,
     captionModel,
@@ -817,24 +837,18 @@ async function drawLabels(
 /**
  * The name labels already placed on the frame, as rectangles.
  *
- * Captions are kept clear of these. Recomputed here from the same
- * `tileRects` + `labelPlacement` the overlay arguments use, rather than being
+ * Captions are kept clear of these. Placed from the same `tileRects` the
+ * overlay arguments use, by the same `labelPlacement` call, rather than being
  * passed along from drawLabels, so the two can never describe different
  * frames: if a label moves, the caption band moves with it.
  */
 function labelBoxesOf(
   labels: LabelStyle | undefined,
-  tiles: readonly GridTile[],
-  geometry: RenderGeometry,
-  cellPadding: number,
-  fit: TileFit,
-  composition: Composition,
-  focusIndex: number,
+  tileBoxes: readonly CellBox[],
 ): LabelBox[] {
   if (labels?.engine !== 'image') return [];
-  const boxes = tileRects(tiles, geometry, cellPadding, fit, { composition, focusIndex });
   const placed: LabelBox[] = [];
-  boxes.forEach((box, index) => {
+  tileBoxes.forEach((box, index) => {
     const image = labels.images[index];
     if (!image) return;
     const at = labelPlacement(box, image, labels.inset);
@@ -858,6 +872,12 @@ export interface CaptionBuild {
   readonly unresolved: number;
   readonly scores: readonly TrackBleedScore[];
   readonly shrunkCues: number;
+  /** What was asked for, and where the band ended up. */
+  readonly requested: CaptionPosition;
+  readonly placement: string;
+  readonly bandOverTile: boolean;
+  /** Tracks whisper returned unformatted, which were given sentence case here. */
+  readonly restyled: number;
 }
 
 /**
@@ -880,6 +900,8 @@ async function buildCaptions(params: {
   readonly options: Options;
   readonly durationMs: number;
   readonly labelBoxes: readonly LabelBox[];
+  /** Where the pictures actually are, which is what `auto` placement reads. */
+  readonly tileBoxes: readonly CellBox[];
   readonly enhanced: boolean;
   readonly sessionId: string;
   readonly edits: TranscriptEdits;
@@ -912,6 +934,7 @@ async function buildCaptions(params: {
   let loopsDropped = 0;
   let silentDropped = 0;
   let unsureDropped = 0;
+  let restyled = 0;
   let language = params.options.captionLanguage;
 
   // --bleed-source accepts a name or a slug, like --focus does, because a slug
@@ -972,6 +995,7 @@ async function buildCaptions(params: {
       language: params.options.captionLanguage,
       binary,
       cacheDir,
+      stylePrompt: STYLE_PROMPT,
       onLog: params.options.verbose ? (line) => console.log(`${DIM}  ${line}${RESET}`) : undefined,
     });
     if (result.cached) cachedTracks += 1;
@@ -980,6 +1004,29 @@ async function buildCaptions(params: {
 
     const cleaned = dropRepeatLoops(result.words);
     loopsDropped += cleaned.dropped;
+
+    // Every speaker reads the same way, whatever whisper felt like doing on
+    // this one track. STYLE_PROMPT makes this a no-op on a fresh transcript;
+    // it is here for the ones it cannot reach — a cached transcript from
+    // before the prompt, a different model, a build without the flag.
+    const styled = normaliseTranscriptStyle(
+      {
+        participantUid: participant.participantUid,
+        slug: participant.slug,
+        displayName: participant.displayName,
+        language: result.language,
+        words: cleaned.words,
+      },
+      CAPTION_LIMITS,
+    );
+    if (styled.changed > 0) {
+      restyled += 1;
+      console.log(
+        `${YELLOW}  ${participant.slug}: came back without sentence case or punctuation; ` +
+          `${styled.changed} word(s) given it here${RESET}`,
+      );
+    }
+
     console.log(
       `${DIM}  ${participant.slug}: ${cleaned.words.length} words` +
         `${result.cached ? ' (cached)' : ''}` +
@@ -987,13 +1034,7 @@ async function buildCaptions(params: {
         `, speech level ${envelope.medianSpeechDb.toFixed(1)} dBFS${RESET}`,
     );
 
-    transcripts.push({
-      participantUid: participant.participantUid,
-      slug: participant.slug,
-      displayName: participant.displayName,
-      language: result.language,
-      words: cleaned.words,
-    });
+    transcripts.push(styled.speaker);
   }
 
   // Pairwise lag modes, measured once per pair over the whole session. This is
@@ -1102,11 +1143,16 @@ async function buildCaptions(params: {
   const merged = mergeCues(perSpeaker, energy, CAPTION_LIMITS);
 
   const metrics = captionMetrics(params.geometry, params.settings.size);
-  const band = captionBand(
-    params.geometry,
-    metrics,
-    CAPTION_LIMITS.maxLines,
-    params.labelBoxes,
+  const band = captionBand(params.geometry, metrics, CAPTION_LIMITS.maxLines, {
+    labelBoxes: params.labelBoxes,
+    tileBoxes: params.tileBoxes,
+    position: params.settings.position,
+  });
+  console.log(
+    `${DIM}  caption band: ${params.settings.position} → ${band.placement}, ` +
+      `y=${band.y}..${band.y + band.height}` +
+      `${bandIntersects(band, params.tileBoxes) ? ' — OVER a tile' : ', clear of every tile'}` +
+      `${RESET}`,
   );
 
   const drawn = await drawCaptions(merged.cues, {
@@ -1168,7 +1214,7 @@ async function buildCaptions(params: {
       `${deduped.dropped.length} bleed run(s) reattributed, ` +
       `${deduped.unresolved.length} settled without direct evidence, ` +
       `${merged.resolutions.length} simultaneous cue(s) dropped for the band, `+
-      `band at y=${band.y}${RESET}`,
+      `band ${band.placement} at y=${band.y}${RESET}`,
   );
   for (const score of deduped.scores) {
     if (!score.likelyNoHeadphones) continue;
@@ -1193,6 +1239,10 @@ async function buildCaptions(params: {
     silentDropped,
     unsureDropped,
     unresolved: deduped.unresolved.length,
+    requested: params.settings.position,
+    placement: band.placement,
+    bandOverTile: bandIntersects(band, params.tileBoxes),
+    restyled,
     scores: deduped.scores,
     shrunkCues: drawn.shrunk,
   };
@@ -1766,6 +1816,20 @@ function buildReport(
       `Captions: ${captions.cues.length} cues, language ${captions.language}` +
         `, ${captions.cachedTracks} track(s) from cache`,
     );
+    lines.push(
+      `  placed ${captions.requested} → ${captions.placement}` +
+        (captions.bandOverTile
+          ? ' — the frame had no clear space, so the band sits over a tile'
+          : ', clear of every tile'),
+    );
+    if (captions.restyled > 0) {
+      lines.push(
+        `  ${captions.restyled} track(s) came back from whisper without sentence case or`,
+      );
+      lines.push(
+        '  punctuation and were given it here, so every speaker reads the same way.',
+      );
+    }
     // Written down because these are judgements the render made on your behalf
     // and will not make the same way next time if the audio changes.
     lines.push(
@@ -1996,13 +2060,16 @@ function effectiveSettings(
   // through `pick`: typing only --caption-size must change the size and leave
   // the saved on/off alone, and typing only --captions must turn them on at
   // the saved size.
-  const captionFlags = ['captions', 'caption-size', 'caption-names'];
+  const captionFlags = ['captions', 'caption-size', 'caption-position', 'caption-names'];
   const captions: CaptionSettings = {
     enabled: options.provided.has('captions') ? options.captions : base.captions.enabled,
     speakerNames: options.provided.has('caption-names')
       ? options.captionNames
       : base.captions.speakerNames,
     size: options.provided.has('caption-size') ? options.captionSize : base.captions.size,
+    position: options.provided.has('caption-position')
+      ? options.captionPosition
+      : base.captions.position,
   };
 
   const settings: RenderSettings = {
@@ -2486,6 +2553,13 @@ async function main(): Promise<void> {
     const backdrop = await resolveBackdrop(composed.backdrop, options.outDir);
     let style: FrameStyle | undefined;
     let maskPaths: string[] | undefined;
+    // Where the pictures land. Computed once and handed to everything that
+    // needs to know — masks, labels, the caption band — so a tile cannot be
+    // in one place for the mask and another for the caption under it.
+    let tileBoxes = tileRects(rendered, geometry, 0, composed.fit, {
+      composition: composed.composition,
+      focusIndex,
+    });
     if (backdrop.value !== null) {
       console.log(`${DIM}  backdrop: ${backdrop.description}${RESET}`);
       const look = frameGeometry(composed);
@@ -2498,10 +2572,11 @@ async function main(): Promise<void> {
       // every tile is its cell and there is only ever one; under `fit`, or in
       // an arrangement with a large tile, the rectangles genuinely differ and
       // each needs its own.
-      const rects = tileRects(rendered, geometry, style.cellPadding, composed.fit, {
+      tileBoxes = tileRects(rendered, geometry, style.cellPadding, composed.fit, {
         composition: composed.composition,
         focusIndex,
       });
+      const rects = tileBoxes;
       const drawn = new Map<string, string>();
       maskPaths = [];
       for (const rect of rects) {
@@ -2570,15 +2645,8 @@ async function main(): Promise<void> {
         settings: composed.captions,
         options,
         durationMs: plan.durationMs,
-        labelBoxes: labelBoxesOf(
-          labels,
-          rendered,
-          geometry,
-          style?.cellPadding ?? 0,
-          composed.fit,
-          composed.composition,
-          focusIndex,
-        ),
+        labelBoxes: labelBoxesOf(labels, tileBoxes),
+        tileBoxes,
         enhanced: enhancedWavs.length > 0,
       });
       written.push(...captionBuild.files);

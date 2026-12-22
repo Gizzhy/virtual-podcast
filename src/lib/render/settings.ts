@@ -1,7 +1,10 @@
 import { isEnhanceLevel, type EnhanceLevel } from './audio';
 import {
+  CAPTION_POSITIONS,
   CAPTION_SIZES,
   DEFAULT_CAPTION_SETTINGS,
+  isCaptionPosition,
+  type CaptionPosition,
   type CaptionSettings,
   type CaptionSize,
 } from './captions';
@@ -404,7 +407,18 @@ function parseCaptions(value: unknown, problems: string[]): CaptionSettings {
     }
   }
 
-  return { enabled, speakerNames, size };
+  let position: CaptionPosition = DEFAULT_CAPTION_SETTINGS.position;
+  if (record.position !== undefined) {
+    if (isCaptionPosition(record.position)) position = record.position;
+    else {
+      problems.push(
+        `captions.position "${String(record.position)}" is not ` +
+          `${CAPTION_POSITIONS.join(', ')}; placing them automatically`,
+      );
+    }
+  }
+
+  return { enabled, speakerNames, size, position };
 }
 
 /** One line describing the whole lot, for the console and the report. */
@@ -416,7 +430,8 @@ export function describeSettings(settings: RenderSettings): string {
     settings.labels ? 'labels' : 'no labels',
     `enhance ${settings.enhance}`,
     settings.captions.enabled
-      ? `captions ${settings.captions.size}${settings.captions.speakerNames ? ' with names' : ''}`
+      ? `captions ${settings.captions.size} ${settings.captions.position}` +
+        `${settings.captions.speakerNames ? ' with names' : ''}`
       : 'no captions',
   ].join(' · ');
 }
@@ -455,6 +470,7 @@ export function renderCommandWithFlags(
   flags.push(settings.captions.enabled ? '--captions' : '--no-captions');
   if (settings.captions.enabled) {
     flags.push('--caption-size', settings.captions.size);
+    flags.push('--caption-position', settings.captions.position);
     if (settings.captions.speakerNames) flags.push('--caption-names');
     else flags.push('--no-caption-names');
   }

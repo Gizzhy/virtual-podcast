@@ -1631,24 +1631,39 @@ async function main(): Promise<void> {
     check('settings: captions on name their size and whether names are shown',
       describeSettings({
         ...DEFAULT_RENDER_SETTINGS,
-        captions: { enabled: true, speakerNames: true, size: 'large' },
-      }).includes('captions large with names'));
+        captions: { enabled: true, speakerNames: true, size: 'large', position: 'auto' },
+      }).includes('captions large auto with names'));
     check('settings: captions off is an explicit flag too',
       renderCommandWithFlags('abc123', DEFAULT_RENDER_SETTINGS).includes('--no-captions'));
     check('settings: captions on spell out size and names as flags',
       (() => {
         const flags = renderCommandWithFlags('abc123', {
           ...DEFAULT_RENDER_SETTINGS,
-          captions: { enabled: true, speakerNames: false, size: 'small' },
+          captions: { enabled: true, speakerNames: false, size: 'small', position: 'bottom' },
         });
         return flags.includes('--captions') &&
           flags.includes('--caption-size small') &&
+          flags.includes('--caption-position bottom') &&
           flags.includes('--no-caption-names');
       })());
     check('settings: an unreadable captions field leaves captions OFF',
       (() => {
         const parsed = parseRenderSettings({ captions: 'yes please' });
         return !parsed.settings.captions.enabled && parsed.problems.length === 1;
+      })());
+    check('settings: captions are placed automatically unless told otherwise',
+      DEFAULT_RENDER_SETTINGS.captions.position === 'auto');
+    check('settings: a caption position round-trips through the store',
+      (() => {
+        const parsed = parseRenderSettings({ captions: { enabled: true, position: 'top' } });
+        return parsed.settings.captions.position === 'top' && parsed.problems.length === 0;
+      })());
+    check('settings: an unknown caption position falls back to auto and says so',
+      (() => {
+        const parsed = parseRenderSettings({ captions: { enabled: true, position: 'middle' } });
+        return parsed.settings.captions.enabled &&
+          parsed.settings.captions.position === 'auto' &&
+          parsed.problems.some((problem) => problem.includes('middle'));
       })());
     check('settings: an unknown caption size defaults without turning captions off',
       (() => {

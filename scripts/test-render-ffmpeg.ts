@@ -1140,7 +1140,7 @@ async function main(): Promise<void> {
       ];
 
       const metrics = captionMetrics(GEOMETRY, 'medium');
-      const band = captionBand(GEOMETRY, metrics, CAPTION_LIMITS.maxLines, []);
+      const band = captionBand(GEOMETRY, metrics, CAPTION_LIMITS.maxLines, {});
       const drawnCaptions = await drawCaptions(cues, {
         directory: captionDir,
         band,
@@ -1207,6 +1207,95 @@ async function main(): Promise<void> {
       check('captions: nothing is on screen before the first cue',
         near(beforeAny, beforeAnyBare, 12),
         `rgb(${beforeAny.join(',')}) vs uncaptioned rgb(${beforeAnyBare.join(',')})`);
+
+      // ── Captions must not land on a face ────────────────────────────────
+      //
+      // A `fit` layout letterboxes each tile inside its cell, so the pictures
+      // stop short of the frame and there is backdrop below them with nothing
+      // in it. A real session burned its captions across the middle of three
+      // faces anyway, because "bottom of the frame, above the name labels"
+      // reads the LABELS and the labels sit at the bottom of the picture.
+      //
+      // Two tiles rather than three on purpose: two fitted tiles leave the
+      // SMALLER gap of the two cases, so if the band clears these it clears
+      // three in a row as well.
+      {
+        const fitBoxes = tileRects(tiles, GEOMETRY, 24, 'fit');
+        const fitBand = captionBand(GEOMETRY, metrics, CAPTION_LIMITS.maxLines, {
+          position: 'auto',
+          tileBoxes: fitBoxes,
+          labelBoxes: fitBoxes.map((rect) => ({
+            x: rect.x + appearance.inset,
+            y: rect.y + rect.height - 60 - appearance.inset,
+            width: 240,
+            height: 60,
+          })),
+        });
+        check('captions: a fit layout puts the band in the free backdrop',
+          fitBand.placement === 'below the tiles', fitBand.placement);
+
+        const fitDir = path.join(outDir, 'captions-fit');
+        await mkdir(fitDir, { recursive: true });
+        const fitDrawn = await drawCaptions(cues, {
+          directory: fitDir,
+          band: fitBand,
+          metrics,
+          speakerNames: true,
+        });
+        const fitList = path.join(fitDir, 'captions.txt');
+        await writeFile(
+          fitList,
+          captionConcatList(
+            captionTimeline(cues, fitDrawn.paths, fitDrawn.transparentPath, plan.durationMs),
+          ),
+          'utf8',
+        );
+
+        const options = {
+          style: { background: '#ff00ff', cellPadding: 24, cornerRadius: 0 },
+          fit: 'fit' as const,
+        };
+        const fitShot = path.join(outDir, 'final-fit-captioned.mp4');
+        const fitShotBare = path.join(outDir, 'final-fit-bare.mp4');
+        await runFfmpeg(
+          gridArgs(tiles, plan.durationMs, fitShot, GEOMETRY, {
+            ...options,
+            captions: { concatList: fitList, x: fitBand.x, y: fitBand.y },
+          }),
+          { label: 'fit grid with captions' },
+        );
+        await runFfmpeg(gridArgs(tiles, plan.durationMs, fitShotBare, GEOMETRY, options), {
+          label: 'fit grid without captions',
+        });
+
+        // A caption did arrive: the middle of the band changed.
+        const inBand = await pixelAt(fitShot, centreX, fitBand.y + Math.round(fitBand.height / 2), 1.5);
+        const inBandBare = await pixelAt(
+          fitShotBare, centreX, fitBand.y + Math.round(fitBand.height / 2), 1.5,
+        );
+        check('captions: the caption reached the free space below the tiles',
+          !near(inBand, inBandBare, 12),
+          `rgb(${inBand.join(',')}) vs uncaptioned rgb(${inBandBare.join(',')})`);
+
+        // And it landed nowhere near a face: every pixel down the middle of
+        // every tile is the same as the render without captions. Probed at
+        // 1.5 s, while a caption is on screen -- at any other moment this
+        // would pass whatever the placement was.
+        let touched: string | null = null;
+        for (const [index, rect] of fitBoxes.entries()) {
+          for (const down of [0.25, 0.5, 0.75]) {
+            const x = rect.x + Math.round(rect.width / 2);
+            const y = rect.y + Math.round(rect.height * down);
+            const over = await pixelAt(fitShot, x, y, 1.5);
+            const under = await pixelAt(fitShotBare, x, y, 1.5);
+            if (!near(over, under, 12)) {
+              touched = `tile ${index} at ${x},${y}: rgb(${over.join(',')}) vs rgb(${under.join(',')})`;
+            }
+          }
+        }
+        check('captions: and no pixel of any tile was touched by it',
+          touched === null, touched ?? 'every tile identical to the uncaptioned render');
+      }
 
       // Captions off must mean captions off: the same tiles, the same
       // arguments bar one, and not a pixel different anywhere in the band.

@@ -14,7 +14,12 @@ import {
 } from '@/lib/firebase/schema';
 import { buildSessionTimeline } from '@/lib/sessions/segments';
 import { ENHANCE_LEVELS, type EnhanceLevel } from '@/lib/render/audio';
-import { CAPTION_SIZES, type CaptionSize } from '@/lib/render/captions';
+import {
+  CAPTION_POSITIONS,
+  CAPTION_SIZES,
+  type CaptionPosition,
+  type CaptionSize,
+} from '@/lib/render/captions';
 import { COMPOSITIONS, type Composition, type TileFit } from '@/lib/render/layout';
 import {
   describeSettings,
@@ -628,6 +633,33 @@ export function SessionSettingsClient({ sessionId }: { sessionId: string }) {
                           : size === 'medium'
                             ? 'Medium — the default'
                             : 'Large'}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+
+                <Field
+                  label="Caption position"
+                  hint="Auto reads the layout: with fit, the captions go in the empty backdrop under the tiles instead of across anybody's face."
+                >
+                  <Select
+                    value={settings.captions.position}
+                    onChange={(event) =>
+                      update({
+                        captions: {
+                          ...settings.captions,
+                          position: event.target.value as CaptionPosition,
+                        },
+                      })
+                    }
+                  >
+                    {CAPTION_POSITIONS.map((position) => (
+                      <option key={position} value={position}>
+                        {position === 'auto'
+                          ? 'Auto — free space below the tiles, else the bottom'
+                          : position === 'bottom'
+                            ? 'Bottom of the frame, above the names'
+                            : 'Top of the frame'}
                       </option>
                     ))}
                   </Select>

@@ -1,7 +1,12 @@
 'use client';
 
+import {
+  captionBand,
+  captionMetrics,
+  CAPTION_LIMITS,
+} from '@/lib/render/captions';
 import { tileRects } from '@/lib/render/layout';
-import { LABEL_APPEARANCE, scaleAppearance } from '@/lib/render/labels';
+import { estimatedLabelHeight, LABEL_APPEARANCE, scaleAppearance } from '@/lib/render/labels';
 import {
   focusIndexFor,
   frameGeometry,
@@ -19,7 +24,10 @@ import { initialsOf, type PreviewFrame } from '@/lib/preview/frames';
  *
  * What it cannot show, and says so on the page rather than faking: the audio
  * enhancement, and the exact pixel width of a name label, which depends on the
- * font metrics and is measured in Node at render time.
+ * font metrics and is measured in Node at render time. The caption band is
+ * drawn, because where it lands is the one thing about captions a still frame
+ * can honestly answer, and it was answered wrongly for a whole render before
+ * anybody could see it.
  */
 
 /** The preview is always reasoned about at 1080p and scaled by CSS. */
@@ -68,6 +76,25 @@ export function RenderPreview({
     focusIndex,
   });
   const appearance = scaleAppearance(LABEL_APPEARANCE, FRAME.height);
+
+  // The caption band, from the same call the render makes. Label boxes are
+  // rebuilt here rather than read off the DOM: only their TOP edge matters to
+  // the band, and that is the tile's bottom less the inset and one label
+  // height, none of which depends on the name in it.
+  const labelHeight = estimatedLabelHeight(appearance);
+  const captionMetricsFor = captionMetrics(FRAME, settings.captions.size);
+  const band = captionBand(FRAME, captionMetricsFor, CAPTION_LIMITS.maxLines, {
+    position: settings.captions.position,
+    tileBoxes: rects,
+    labelBoxes: settings.labels
+      ? rects.map((rect) => ({
+          x: rect.x + appearance.inset,
+          y: rect.y + rect.height - labelHeight - appearance.inset,
+          width: 0,
+          height: labelHeight,
+        }))
+      : [],
+  });
 
   const background =
     backdropUrl !== null
@@ -145,6 +172,39 @@ export function RenderPreview({
           </div>
         );
       })}
+
+      {settings.captions.enabled ? (
+        <div
+          className="absolute flex items-center justify-center"
+          style={{
+            left: percent(band.x, FRAME.width),
+            top: percent(band.y, FRAME.height),
+            width: percent(band.width, FRAME.width),
+            height: percent(band.height, FRAME.height),
+          }}
+        >
+          <span
+            className="truncate bg-black/[0.66] text-center font-medium text-white"
+            style={{
+              maxWidth: percent(captionMetricsFor.maxWidth, FRAME.width),
+              fontSize: percent(captionMetricsFor.fontSize, FRAME.width),
+              paddingLeft: percent(captionMetricsFor.paddingX, FRAME.width),
+              paddingRight: percent(captionMetricsFor.paddingX, FRAME.width),
+              paddingTop: percent(captionMetricsFor.paddingY, FRAME.width),
+              paddingBottom: percent(captionMetricsFor.paddingY, FRAME.width),
+              borderRadius: percent(captionMetricsFor.cornerRadius, FRAME.width),
+              lineHeight: 1.2,
+            }}
+          >
+            {settings.captions.speakerNames ? (
+              <span style={{ color: '#7ad7c4' }}>
+                {tiles[0]?.displayName.split(' ')[0] ?? 'Speaker'}:{' '}
+              </span>
+            ) : null}
+            This is where the captions go
+          </span>
+        </div>
+      ) : null}
     </div>
   );
 }
